@@ -1,0 +1,111 @@
+namespace transfuse
+
+/// What introduces the camera's own metadata inside the H.264 SEI user data.
+const MARKER: str = "MDPM"
+
+/// How many leading pictures are searched for the date; a clip cut mid-scene may lack it in the first.
+const PICTURES: u64 = 30
+
+const MAX_STREAM_BYTES: u64 = 16777216
+
+/// The recording date the camera wrote in `stream`, an H.264 elementary stream, by the camera's own
+/// clock. Entries that are cut short or name no real date are passed over.
+pub fn camera_date(stream: [u8]) -> Option<std.time.DateTime> {
+    let from: u64 = 0
+    while from < stream.len {
+        let at = std.bytes.find(stream, from, stream.len, std.bytes.of_str(MARKER))
+        if at == stream.len { return .None }
+        if entries_date(unescape(stream, at + MARKER.len())) is .Some(date) { return .Some(date) }
+        from = at + 1
+    }
+    .None
+}
+
+/// The first 1276 payload bytes at `from`, the most a marker can introduce, without the H.264
+/// emulation prevention bytes. Stops where the NAL unit does.
+fn unescape(stream: [u8], from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    let i = from
+    while i < stream.len && out.len() < 1276 {
+        let byte = stream[i]
+        i += 1
+        if zeros >= 2 {
+            if byte < 3 { return out }
+            if byte == 3 {
+                zeros = 0
+                continue
+            }
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+        out.push(byte)
+    }
+    out
+}
+
+/// The date in `payload`: a count, then that many entries of a tag and four bytes.
+fn entries_date(payload: [u8]) -> Option<std.time.DateTime> {
+    if payload.len == 0 { return .None }
+    let year_month: Option<u64> = .None
+    let day_time: Option<u64> = .None
+    for n in 0..payload[0].to_u64() {
+        let at = 1 + n * 5
+        if at + 5 > payload.len { break }
+        if payload[at] == 0x18 { year_month = .Some(at + 1) }
+        if payload[at] == 0x19 { day_time = .Some(at + 1) }
+    }
+    let .Some(ym) = year_month else { return .None }
+    let .Some(dt) = day_time else { return .None }
+    // The byte at `ym` is the time zone, in a form not known for certain.
+    let .Some(century) = bcd(payload[ym + 1]) else { return .None }
+    let .Some(year) = bcd(payload[ym + 2]) else { return .None }
+    let .Some(month) = bcd(payload[ym + 3]) else { return .None }
+    let .Some(day) = bcd(payload[dt]) else { return .None }
+    let .Some(hour) = bcd(payload[dt + 1]) else { return .None }
+    let .Some(minute) = bcd(payload[dt + 2]) else { return .None }
+    let .Some(second) = bcd(payload[dt + 3]) else { return .None }
+    // Years before 1970 come from a clock that was never set.
+    if century < 19 || (century == 19 && year < 70) { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let full_year = century.to_i32() * 100 + year.to_i32()
+    let date = try { std.time.date(full_year, month, day)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(std.time.DateTime { date, time: std.time.TimeOfDay { hour, minute, second, nano: 0 } })
+}
+
+/// The two decimal digits packed in `byte`.
+fn bcd(byte: u8) -> Option<u8> {
+    let tens = byte / 16
+    let ones = byte % 16
+    if tens > 9 || ones > 9 { return .None }
+    .Some(tens * 10 + ones)
+}
+
+/// The ffmpeg arguments that write the first pictures of `video` as a bare H.264 stream.
+pub fn stream_args(video: str) -> Vec<str> {
+    [
+        "-nostdin", "-v", "error", "-i", "file:$video", "-map", "0:V:0", "-c", "copy",
+        "-frames:v", "$PICTURES", "-f", "h264", "-",
+    ]
+}
+
+/// When the camera recorded `video`, or `None` when that cannot be read for any reason.
+pub fn read_camera_date(video: str) -> Option<std.time.DateTime> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = stream_args(video)
+    let output = std.sys.run_bytes(cmd, MAX_STREAM_BYTES) catch { std.sys.IoError { .. } => return .None }
+    camera_date(output.stdout)
+}
+
+/// The creation time stored in the MP4 at `path`, or `None` when that cannot be read.
+pub fn stored_creation_time(path: str) -> Option<std.time.Timestamp> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-show_entries", "format_tags=creation_time",
+        "-of", "default=noprint_wrappers=1:nokey=1", "file:$path",
+    ]
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    try { .Some(std.time.parse_rfc3339(output.stdout.trim())?) } catch { std.Malformed { .. } => .None }
+}

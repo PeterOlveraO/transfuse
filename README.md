@@ -47,7 +47,8 @@ La ventana está hecha con GTK 3 y usa el comando `transfuse`, así que primero 
 | `-h`, `--ayuda` | Muestra la ayuda. |
 
 Las carpetas se recorren completas. Los originales no se modifican, un MP4 que ya existe no se
-reemplaza y el resultado conserva la fecha de modificación del original.
+reemplaza. La fecha y hora que grabó la cámara queda en los metadatos del MP4 y como fecha del
+archivo; si el video no la trae, se conserva la fecha de modificación del original.
 
 ## Límites
 

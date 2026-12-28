@@ -45,7 +45,9 @@ pub fn probe_args(video: str) -> Vec<str> {
 }
 
 /// The ffmpeg arguments that move `video` into an MP4 at `part`. The picture is always copied.
-pub fn ffmpeg_args(video: str, part: str, keep_audio: bool) -> Vec<str> {
+/// `recorded` becomes the creation time: ffmpeg reads a date without a zone as this computer's local
+/// time and stores it as UTC.
+pub fn ffmpeg_args(video: str, part: str, keep_audio: bool, recorded: Option<std.time.DateTime>) -> Vec<str> {
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-stats", "-y",
         "-i", "file:$video", "-map", "0:V:0", "-map", "0:a?", "-c:v", "copy",
@@ -55,12 +57,14 @@ pub fn ffmpeg_args(video: str, part: str, keep_audio: bool) -> Vec<str> {
     } else {
         args.append_move(["-c:a", "aac", "-b:a", "256k"])
     }
+    if recorded is .Some(date) { args.append_move(["-metadata", "creation_time=$date"]) }
     args.append_move(["-movflags", "+faststart", "-f", "mp4", "file:$part"])
     args
 }
 
-/// Writes `video` as an MP4 at `target`, which appears only once it is complete, and gives it
-/// the original's modification time.
+/// Writes `video` as an MP4 at `target`, which appears only once it is complete. Its creation
+/// and modification times are when the camera recorded it; without that date it only gets the
+/// original's modification time.
 pub fn convert(video: str, target: str, keep_audio: bool) needs { std.sys.Fs, std.sys.Process } fails { TargetExists, ConvertError, std.sys.IoError } {
     let codec = video_codec(video)?
     if codec != "h264" {
@@ -71,9 +75,10 @@ pub fn convert(video: str, target: str, keep_audio: bool) needs { std.sys.Fs, st
     let dir = std.path.parent(target) ?? ""
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
 
+    let recorded = read_camera_date(video)
     let part = "$target.transfuse-part"
     let cmd = std.sys.command("ffmpeg")
-    cmd.args = ffmpeg_args(video, part, keep_audio)
+    cmd.args = ffmpeg_args(video, part, keep_audio, recorded)
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
     let output = run_tool(cmd)?
@@ -82,7 +87,9 @@ pub fn convert(video: str, target: str, keep_audio: bool) needs { std.sys.Fs, st
         fail ConvertError { message: "ffmpeg no pudo convertir el video" }
     }
     let original = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(video))?
-    let time = std.sys.FileTime.At { value: original.modified }
+    let modified = original.modified
+    if recorded.is_some() && stored_creation_time(part) is .Some(created) { modified = created }
+    let time = std.sys.FileTime.At { value: modified }
     std.sys.Fs.set_times(part, time, time)?
     std.sys.Fs.rename(part, target)?
 }
