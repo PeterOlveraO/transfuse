@@ -55,7 +55,8 @@ archivo; si el video no la trae, se conserva la fecha de modificación del origi
 - El video entrelazado (1080i) sigue entrelazado, porque la imagen no se recodifica.
 - Las grabaciones largas que la cámara divide en varios archivos no se unen.
 - Con `-o`, dos videos con el mismo nombre en carpetas distintas chocan: el segundo se omite.
-- Los subtítulos no se copian.
+- La pista de subtítulos original no se copia. En su lugar, el MP4 lleva otra con la fecha y hora de
+  grabación, que se puede activar o desactivar en el reproductor.
 
 ## Pruebas
 

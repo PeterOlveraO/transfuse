@@ -1,0 +1,22 @@
+namespace transfuse
+
+fn at(day: std.time.Day, hour: std.time.Hour, minute: std.time.Minute, second: std.time.Second) -> std.time.DateTime {
+    std.time.DateTime {
+        date: std.time.Date { year: 2026, month: 12, day }
+        time: std.time.TimeOfDay { hour, minute, second, nano: 0 }
+    }
+}
+
+test "captions change with the clock's minute" {
+    assert date_captions(at(25, 14, 45, 59), 62500) == "1\n00:00:00,000 --> 00:00:01,000\n25.12.2026  14:45\n\n2\n00:00:01,000 --> 00:01:01,000\n25.12.2026  14:46\n\n3\n00:01:01,000 --> 00:01:02,500\n25.12.2026  14:47\n\n"
+}
+
+test "captions cross midnight and the year" {
+    let text = date_captions(at(31, 23, 59, 30), 40007)
+    assert text.contains("31.12.2026  23:59")
+    assert text.contains("00:00:30,000 --> 00:00:40,007\n01.01.2027  00:00")
+}
+
+test "no caption without a length" {
+    assert date_captions(at(25, 14, 45, 59), 0) == ""
+}

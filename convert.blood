@@ -46,12 +46,20 @@ pub fn probe_args(video: str) -> Vec<str> {
 
 /// The ffmpeg arguments that move `video` into an MP4 at `part`. The picture is always copied.
 /// `recorded` becomes the creation time: ffmpeg reads a date without a zone as this computer's local
-/// time and stores it as UTC.
-pub fn ffmpeg_args(video: str, part: str, keep_audio: bool, recorded: Option<std.time.DateTime>) -> Vec<str> {
+/// time and stores it as UTC. `captions`, SubRip text, becomes a subtitle track.
+pub fn ffmpeg_args(video: str, part: str, keep_audio: bool, recorded: Option<std.time.DateTime>, captions: str) -> Vec<str> {
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-stats", "-y",
-        "-i", "file:$video", "-map", "0:V:0", "-map", "0:a?", "-c:v", "copy",
+        "-i", "file:$video",
     ]
+    if !captions.is_empty() { args.append_move(["-f", "srt", "-i", "data:text/plain,$captions"]) }
+    args.append_move(["-map", "0:V:0", "-map", "0:a?", "-c:v", "copy"])
+    if !captions.is_empty() {
+        args.append_move([
+            "-map", "1:0", "-c:s", "mov_text",
+            "-metadata:s:s:0", "handler_name=Fecha y hora", "-metadata:s:s:0", "language=spa",
+        ])
+    }
     if keep_audio {
         args.append_move(["-c:a", "copy"])
     } else {
@@ -76,9 +84,10 @@ pub fn convert(video: str, target: str, keep_audio: bool) needs { std.sys.Fs, st
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
 
     let recorded = read_camera_date(video)
+    let captions = if recorded is .Some(start) { date_captions(start, length_ms(video)) } else { "" }
     let part = "$target.transfuse-part"
     let cmd = std.sys.command("ffmpeg")
-    cmd.args = ffmpeg_args(video, part, keep_audio, recorded)
+    cmd.args = ffmpeg_args(video, part, keep_audio, recorded, captions)
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
     let output = run_tool(cmd)?

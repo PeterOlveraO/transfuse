@@ -26,7 +26,7 @@ test "places the MP4" {
 
 test "always copies the picture" {
     for keep in [true, false] {
-        let args = std.text.join(ffmpeg_args("a.mts", "a.part", keep, .None), " ")
+        let args = std.text.join(ffmpeg_args("a.mts", "a.part", keep, .None, ""), " ")
         assert args.contains("-c:v copy")
         assert args.contains("-c:a copy") == keep
     }
@@ -35,9 +35,9 @@ test "always copies the picture" {
 test "passes the recording date without a zone" {
     let date = std.time.date(2026, 12, 25)?
     let time = std.time.TimeOfDay { hour: 14, minute: 45, second: 59, nano: 0 }
-    let dated = ffmpeg_args("a.mts", "a.part", false, .Some(std.time.DateTime { date, time }))
+    let dated = ffmpeg_args("a.mts", "a.part", false, .Some(std.time.DateTime { date, time }), "1\n")
     assert dated.contains("creation_time=2026-12-25T14:45:59")
-    assert !std.text.join(ffmpeg_args("a.mts", "a.part", false, .None), " ").contains("creation_time")
+    assert !std.text.join(ffmpeg_args("a.mts", "a.part", false, .None, ""), " ").contains("creation_time")
 }
 
 test "walks folders for AVCHD files only" {
@@ -49,4 +49,10 @@ test "walks folders for AVCHD files only" {
         collect("/v", mut videos)?
         assert videos == ["/v/BDMV/STREAM/00001.MTS"]
     }
+}
+
+test "adds the captions only when there are some" {
+    let with = std.text.join(ffmpeg_args("a.mts", "a.part", false, .None, "1\n"), " ")
+    let without = std.text.join(ffmpeg_args("a.mts", "a.part", false, .None, ""), " ")
+    assert with.contains("-map 1:0 -c:s mov_text") && !without.contains("mov_text")
 }

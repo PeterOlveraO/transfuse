@@ -1,0 +1,52 @@
+namespace transfuse
+
+const MINUTES_PER_DAY: u64 = 1440
+
+/// SubRip captions with the date and time on screen, like the camera's own: one per minute of the
+/// clock, for a video of `length_ms` whose recording began at `start`. Empty when it has no length.
+pub fn date_captions(start: std.time.DateTime, length_ms: u64) -> str {
+    let out = ""
+    let first_minute = start.time.hour.to_u64() * 60 + start.time.minute.to_u64()
+    let from: u64 = 0
+    let until = (60 - start.time.second.to_u64()) * 1000
+    let n: u64 = 0
+    while from < length_ms {
+        let minute = first_minute + n
+        let day = std.time.add_days(start.date, (minute / MINUTES_PER_DAY).to_i64())
+        let of_day = minute % MINUTES_PER_DAY
+        n += 1
+        let to = std.num.min(until, length_ms)
+        let date = "${two(day.day.to_u64())}.${two(day.month.to_u64())}.${day.year}"
+        out.push("$n\n${srt_time(from)} --> ${srt_time(to)}\n")
+        out.push("$date  ${two(of_day / 60)}:${two(of_day % 60)}\n\n")
+        from = until
+        until += 60000
+    }
+    out
+}
+
+/// `ms` as SubRip writes a time: `HH:MM:SS,mmm`.
+fn srt_time(ms: u64) -> str {
+    let s = ms / 1000
+    let rest = ms % 1000
+    let thousandths = if rest < 10 { "00$rest" } else if rest < 100 { "0$rest" } else { "$rest" }
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)},$thousandths"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// How long `video` lasts, in milliseconds, or 0 when that cannot be read.
+pub fn length_ms(video: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "V:0", "-show_entries", "stream=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", "file:$video",
+    ]
+    let output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 0 }
+    // A transport stream can list the same stream again under its program.
+    for line in output.stdout.lines() {
+        let seconds = std.num.parse_f64(line.trim()) ?? 0.0
+        if seconds > 0.0 && seconds < 1000000.0 { return (seconds * 1000.0).to_u64() }
+    }
+    0
+}
