@@ -1,0 +1,75 @@
+namespace transfuse
+
+const HELP: str = """
+    transfuse: pasa videos AVCHD (.mts, .m2ts) a MP4 sin recodificar la imagen
+
+    Uso:
+      transfuse [opciones] ARCHIVO_O_CARPETA...
+
+    Opciones:
+      -o, --salida CARPETA   guarda los MP4 en CARPETA (por defecto, junto al original)
+      --audio-original       conserva el audio tal cual en vez de pasarlo a AAC
+      -h, --ayuda            muestra esta ayuda
+
+    Las carpetas se recorren completas. Los originales nunca se modifican
+    y un MP4 que ya existe no se reemplaza.
+
+    """
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let options = try { parse_args(std.os.args())? } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("transfuse: $message")
+            std.sys.Stdio.eprintln("Usa transfuse --ayuda para ver las opciones.")
+            return 2
+        }
+    }
+    if options.help {
+        std.sys.Stdio.write_out(HELP) catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    run(options)
+}
+
+/// Converts everything `options` names and answers the exit status.
+fn run(options: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let videos: Vec<str> = []
+    let failed: u64 = 0
+    for input in options.inputs {
+        try { collect(input, mut videos)? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("transfuse: no se pudo leer $path")
+                failed += 1
+            }
+        }
+    }
+    if videos.is_empty() && failed == 0 {
+        std.sys.Stdio.eprintln("transfuse: no se encontraron videos .mts o .m2ts")
+        return 1
+    }
+    let converted: u64 = 0
+    let skipped: u64 = 0
+    for video in videos {
+        let target = target_path(video, options.output_dir)
+        std.sys.Stdio.eprintln("$video -> $target")
+        try {
+            convert(video, target, options.keep_audio)?
+            converted += 1
+        } catch {
+            TargetExists { .. } => {
+                std.sys.Stdio.eprintln("  omitido: el MP4 ya existe")
+                skipped += 1
+            }
+            ConvertError { message } => {
+                std.sys.Stdio.eprintln("  error: $message")
+                failed += 1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("  error: no se pudo usar $path")
+                failed += 1
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Convertidos: $converted. Omitidos: $skipped. Con error: $failed.")
+    if failed > 0 { 1 } else { 0 }
+}

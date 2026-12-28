@@ -1,0 +1,110 @@
+namespace transfuse
+
+pub struct TargetExists { pub path: str }
+
+pub struct ConvertError { pub message: str }
+
+/// Whether `path` has an AVCHD extension.
+pub fn is_avchd(path: str) -> bool {
+    let ext = std.path.extension(path) ?? ""
+    ext == "mts" || ext == "MTS" || ext == "m2ts" || ext == "M2TS"
+}
+
+/// Appends the AVCHD videos at `path` to `videos`, walking directories. A file named directly is
+/// taken whatever its extension; symbolic links inside a directory are not followed.
+pub fn collect(path: str, mut videos: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if stat.kind != .Dir {
+        videos.push(path.clone())
+        return
+    }
+    for entry in std.sys.Fs.list(path)? {
+        let child = std.path.join(path, entry.name)
+        if entry.kind == .Dir {
+            collect(child, mut videos)?
+        } else if entry.kind == .File && is_avchd(child) {
+            videos.push(move child)
+        }
+    }
+}
+
+/// Where the MP4 of `video` goes: `output_dir`, or its own directory when that is empty.
+pub fn target_path(video: str, output_dir: str) -> str {
+    let target = std.path.with_extension(video, "mp4") ?? "$video.mp4"
+    if output_dir.is_empty() { return target }
+    let name = std.path.file_name(target) ?? "video.mp4"
+    std.path.join(output_dir, name)
+}
+
+/// The ffprobe arguments that name the codec of the main video stream.
+pub fn probe_args(video: str) -> Vec<str> {
+    [
+        "-v", "error", "-select_streams", "V:0", "-show_entries", "stream=codec_name",
+        "-of", "default=noprint_wrappers=1:nokey=1", "file:$video",
+    ]
+}
+
+/// The ffmpeg arguments that move `video` into an MP4 at `part`. The picture is always copied.
+pub fn ffmpeg_args(video: str, part: str, keep_audio: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-stats", "-y",
+        "-i", "file:$video", "-map", "0:V:0", "-map", "0:a?", "-c:v", "copy",
+    ]
+    if keep_audio {
+        args.append_move(["-c:a", "copy"])
+    } else {
+        args.append_move(["-c:a", "aac", "-b:a", "256k"])
+    }
+    args.append_move(["-movflags", "+faststart", "-f", "mp4", "file:$part"])
+    args
+}
+
+/// Writes `video` as an MP4 at `target`, which appears only once it is complete, and gives it
+/// the original's modification time.
+pub fn convert(video: str, target: str, keep_audio: bool) needs { std.sys.Fs, std.sys.Process } fails { TargetExists, ConvertError, std.sys.IoError } {
+    let codec = video_codec(video)?
+    if codec != "h264" {
+        let found = if codec.is_empty() { "no tiene video" } else { "su video es $codec" }
+        fail ConvertError { message: "no es AVCHD: se esperaba H.264 y $found" }
+    }
+    if std.sys.Fs.exists(target)? { fail TargetExists { path: target.clone() } }
+    let dir = std.path.parent(target) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+
+    let part = "$target.transfuse-part"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ffmpeg_args(video, part, keep_audio)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let output = run_tool(cmd)?
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        std.sys.Fs.remove_tree(part)?
+        fail ConvertError { message: "ffmpeg no pudo convertir el video" }
+    }
+    let original = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(video))?
+    let time = std.sys.FileTime.At { value: original.modified }
+    std.sys.Fs.set_times(part, time, time)?
+    std.sys.Fs.rename(part, target)?
+}
+
+/// The codec of the main video stream, or `""` when there is none.
+fn video_codec(video: str) -> str needs { std.sys.Process } fails { ConvertError, std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = probe_args(video)
+    let output = run_tool(cmd)?
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        fail ConvertError { message: "ffprobe no pudo leer el video: ${output.stderr.trim()}" }
+    }
+    // A transport stream can list the same stream again under its program.
+    for line in output.stdout.lines() {
+        if !line.trim().is_empty() { return line.trim() }
+    }
+    ""
+}
+
+fn run_tool(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { ConvertError, std.sys.IoError } {
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => fail ConvertError { message: "falta ${cmd.program}; instala FFmpeg" }
+        _ => ?
+    }
+}

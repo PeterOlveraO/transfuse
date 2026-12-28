@@ -1,0 +1,45 @@
+namespace transfuse
+
+/// What the command line asked for. An empty `output_dir` means next to each original.
+@derive(std.Eq, std.Show)
+pub struct Options {
+    pub inputs: Vec<str>
+    pub output_dir: str
+    pub keep_audio: bool
+    pub help: bool
+}
+
+@derive(std.Show)
+pub struct UsageError { pub message: str }
+
+/// Reads the arguments, without the program's name. After `--`, everything is an input.
+pub fn parse_args(args: Vec<str>) -> Options fails { UsageError } {
+    let options = Options { inputs: [], output_dir: "", keep_audio: false, help: false }
+    let only_inputs = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if only_inputs || !a.starts_with("-") {
+            options.inputs.push(move a)
+        } else if a == "--" {
+            only_inputs = true
+        } else if a == "-h" || a == "--ayuda" || a == "--help" {
+            options.help = true
+        } else if a == "--audio-original" {
+            options.keep_audio = true
+        } else if a == "-o" || a == "--salida" {
+            if i >= args.len() || args[i].is_empty() {
+                fail UsageError { message: "falta la carpeta después de $a" }
+            }
+            options.output_dir = args[i].clone()
+            i += 1
+        } else {
+            fail UsageError { message: "opción desconocida: $a" }
+        }
+    }
+    if options.inputs.is_empty() && !options.help {
+        fail UsageError { message: "indica al menos un archivo o carpeta" }
+    }
+    options
+}

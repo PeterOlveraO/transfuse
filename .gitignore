@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/transfuse
+
+# Videos
+*.mts
+*.MTS
+*.m2ts
+*.M2TS
+*.mp4
+*.transfuse-part

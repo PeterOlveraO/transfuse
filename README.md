@@ -1,0 +1,49 @@
+# Transfuse
+
+Pasa videos AVCHD (`.mts`, `.m2ts`) a MP4 desde la terminal, sin recodificar la imagen.
+
+AVCHD ya guarda el video en H.264, así que Transfuse lo copia tal cual a un MP4: no hay pérdida
+de calidad de imagen y es mucho más rápido que recodificar. El audio (AC-3 o PCM) se convierte
+a AAC para que se reproduzca en casi cualquier equipo.
+
+## Requisitos
+
+- [FFmpeg](https://ffmpeg.org) (`ffmpeg` y `ffprobe` en el `PATH`)
+- Para compilar: [Blood](https://github.com/anomalyco/blood) 0.0.26 y Clang 16 o posterior
+
+Solo se ha probado en Linux x86-64. Blood está en pre-alpha.
+
+## Compilar
+
+```sh
+blood build -o transfuse
+```
+
+## Uso
+
+```sh
+./transfuse 00001.MTS
+./transfuse -o ~/Videos/mp4 /media/camara/PRIVATE/AVCHD
+```
+
+| Opción | Efecto |
+|---|---|
+| `-o`, `--salida CARPETA` | Guarda los MP4 en esa carpeta. Por defecto quedan junto al original. |
+| `--audio-original` | Conserva el audio sin convertir. Algunos reproductores no lo aceptan en MP4. |
+| `-h`, `--ayuda` | Muestra la ayuda. |
+
+Las carpetas se recorren completas. Los originales no se modifican, un MP4 que ya existe no se
+reemplaza y el resultado conserva la fecha de modificación del original.
+
+## Límites
+
+- El video entrelazado (1080i) sigue entrelazado, porque la imagen no se recodifica.
+- Las grabaciones largas que la cámara divide en varios archivos no se unen.
+- Con `-o`, dos videos con el mismo nombre en carpetas distintas chocan: el segundo se omite.
+- Los subtítulos no se copian.
+
+## Pruebas
+
+```sh
+blood test
+```
