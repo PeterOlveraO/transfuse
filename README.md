@@ -1,6 +1,7 @@
 # Transfuse
 
-Pasa videos AVCHD (`.mts`, `.m2ts`) a MP4 desde la terminal, sin recodificar la imagen.
+Pasa videos AVCHD (`.mts`, `.m2ts`) a MP4 sin recodificar la imagen. Tiene ventana y comando de
+terminal.
 
 AVCHD ya guarda el video en H.264, así que Transfuse lo copia tal cual a un MP4: no hay pérdida
 de calidad de imagen y es mucho más rápido que recodificar. El audio (AC-3 o PCM) se convierte
@@ -9,6 +10,7 @@ a AAC para que se reproduzca en casi cualquier equipo.
 ## Requisitos
 
 - [FFmpeg](https://ffmpeg.org) (`ffmpeg` y `ffprobe` en el `PATH`)
+- Para la ventana: Python 3, GTK 3 y PyGObject (`python3-gi` y `gir1.2-gtk-3.0` en Debian)
 - Para compilar: [Blood](https://github.com/anomalyco/blood) 0.0.26 y Clang 16 o posterior
 
 Solo se ha probado en Linux x86-64. Blood está en pre-alpha.
@@ -19,7 +21,19 @@ Solo se ha probado en Linux x86-64. Blood está en pre-alpha.
 blood build -o transfuse
 ```
 
-## Uso
+## Ventana
+
+```sh
+./ui/transfuse_ui.py
+```
+
+Arrastra tus videos o una carpeta, elige dónde guardar y pulsa "Exportar a MP4". Para tenerla en
+el menú de aplicaciones, ejecuta `./ui/instalar-acceso.sh`. Si después mueves la carpeta del
+proyecto, ejecútalo otra vez.
+
+La ventana está hecha con GTK 3 y usa el comando `transfuse`, así que primero hay que compilarlo.
+
+## Terminal
 
 ```sh
 ./transfuse 00001.MTS
