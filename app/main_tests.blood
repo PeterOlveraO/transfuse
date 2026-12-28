@@ -1,0 +1,20 @@
+namespace transfuse_app
+
+test "finds the Videos folder of the desktop" {
+    let config = "# comment\nXDG_MUSIC_DIR=\"$$HOME/Música\"\nXDG_VIDEOS_DIR=\"$$HOME/Vídeos\"\n"
+    assert videos_folder(config, "/home/ana") == "/home/ana/Vídeos"
+    assert videos_folder("XDG_VIDEOS_DIR=\"/datos/v\"", "/home/ana") == "/datos/v"
+    assert videos_folder("", "/home/ana") == "/home/ana"
+}
+
+test "respects a desktop without animations" {
+    assert animations_off("[KDE]\nAnimationDurationFactor=0\n")
+    assert !animations_off("[KDE]\nAnimationDurationFactor=0.5\n")
+    assert !animations_off("[KDE]\nLookAndFeelPackage=x\n")
+}
+
+test "reads the arguments" {
+    let s = State { output: "/o", home: "/h" }
+    open_arguments(["-o", "/otra", "/v/a.MTS", "/v"], mut s)
+    assert s.output == "/otra" && s.requests == [Request.Scan { paths: ["/v/a.MTS", "/v"] }]
+}

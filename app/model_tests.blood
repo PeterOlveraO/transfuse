@@ -1,0 +1,153 @@
+namespace transfuse_app
+
+priv fn with_videos(n: u64) -> State {
+    let s = State { output: "/home/ana/Vídeos/mp4", home: "/home/ana" }
+    add_paths(mut s, ["/v"])
+    update(mut s, .Found { videos: ["/v/0000$i.MTS" for i in 0..n] })
+    for i in 0..n { update(mut s, .Previewed { index: i, preview: .Missing, seconds: 10.0 }) }
+    s.requests = []
+    s
+}
+
+test "starts empty and cannot export" {
+    let s = State { output: "/o", home: "/h" }
+    assert s.status == EMPTY_STATUS
+    assert !s.can_export()
+    update(mut s, .Export)
+    assert s.phase == .Idle && s.requests.is_empty()
+}
+
+test "picking a folder scans it and then loads the previews" {
+    let s = State { output: "/home/ana/Vídeos/mp4", home: "/home/ana" }
+    update(mut s, .PickFolder)
+    assert s.phase == .Picking && s.busy()
+    // A second picker does not open over the first.
+    update(mut s, .PickVideos)
+    assert s.requests == [Request.OpenPicker { picker: .Folder, start: "/home/ana/Vídeos" }]
+    s.requests = []
+    update(mut s, .Picked { picker: .Folder, paths: ["/v"] })
+    assert s.phase == .Scanning && s.requests == [Request.Scan { paths: ["/v"] }]
+    s.requests = []
+    update(mut s, .Found { videos: ["/v/a.MTS", "/v/b.MTS", "/v/a.MTS"] })
+    assert s.videos.len() == 2 && s.videos[0].name == "a.MTS"
+    assert s.status == "2 videos listos" && s.can_export()
+    assert s.requests == [Request.LoadPreviews { videos: ["/v/a.MTS", "/v/b.MTS"] }]
+}
+
+test "closing the picker without choosing changes nothing" {
+    let s = with_videos(3)
+    update(mut s, .PickVideos)
+    update(mut s, .Picked { picker: .Videos, paths: [] })
+    assert s.phase == .Idle && s.videos.len() == 3 && s.status == "3 videos listos"
+}
+
+test "a folder without videos says so" {
+    let s = with_videos(0)
+    assert s.status == "No hay videos AVCHD ahí" && !s.can_export()
+}
+
+test "without kdialog the window says what is missing" {
+    let s = with_videos(1)
+    update(mut s, .PickOutput)
+    update(mut s, .PickerMissing)
+    assert s.status == "Falta kdialog" && s.detail.contains("apt install kdialog")
+    assert s.phase == .Idle && s.can_export()
+}
+
+test "changes the destination" {
+    let s = with_videos(1)
+    update(mut s, .PickOutput)
+    update(mut s, .Picked { picker: .Output, paths: ["/otra"] })
+    assert s.output == "/otra" && s.videos.len() == 1
+}
+
+test "exports one video after another and fills the drop" {
+    let s = with_videos(2)
+    update(mut s, .Export)
+    assert s.status == "Exportando" && s.detail == "1 de 2"
+    assert s.requests == [Request.Convert { video: "/v/00000.MTS", output: "/home/ana/Vídeos/mp4" }]
+    update(mut s, .Progress { seconds: 5.0 })
+    assert s.videos[0].done == 0.5 && s.level == 0.25
+    // An older time never takes the progress back, and one past the end does not overflow it.
+    update(mut s, .Progress { seconds: 2.0 })
+    assert s.level == 0.25
+    update(mut s, .Progress { seconds: 99.0 })
+    assert s.level == 0.5
+    update(mut s, .Converted { outcome: .Done })
+    assert s.videos[0].stage == .Done && s.videos[1].stage == .Exporting && s.detail == "2 de 2"
+    update(mut s, .Converted { outcome: .Skipped })
+    assert s.level == 1.0 && s.phase == .Idle
+    assert s.status == "1 video exportado" && s.detail == "1 ya existía y no se reemplazó"
+}
+
+test "a length that arrives late does not lower the drop" {
+    let s = with_videos(3)
+    s.videos[2].seconds = 0.0
+    update(mut s, .Export)
+    update(mut s, .Converted { outcome: .Done })
+    let before = s.level
+    update(mut s, .Previewed { index: 2, preview: .Missing, seconds: 9000.0 })
+    update(mut s, .Progress { seconds: 1.0 })
+    assert s.level == before
+}
+
+test "cancelling stops at the current video" {
+    let s = with_videos(3)
+    update(mut s, .Export)
+    update(mut s, .Converted { outcome: .Done })
+    s.requests = []
+    update(mut s, .Export)
+    assert s.requests == [Request.Cancel] && !s.can_export()
+    // A second press does not ask again.
+    update(mut s, .Export)
+    assert s.requests.len() == 1
+    update(mut s, .Converted { outcome: .Cancelled })
+    assert s.phase == .Idle && s.level == 0.0
+    assert s.status == "Exportación cancelada" && s.detail == "1 video exportado antes de cancelar"
+    assert s.videos[1].stage == .Cancelled && s.videos[2].stage == .Waiting
+    // And it can start over.
+    update(mut s, .Export)
+    assert s.videos[0].stage == .Exporting && s.videos[1].stage == .Waiting
+}
+
+test "a video that ends just before the cancel still counts" {
+    let s = with_videos(2)
+    update(mut s, .Export)
+    update(mut s, .Export)
+    s.requests = []
+    update(mut s, .Converted { outcome: .Done })
+    assert s.videos[0].stage == .Done && s.requests.is_empty()
+    assert s.detail == "1 video exportado antes de cancelar"
+}
+
+test "when all fail the drop empties and each card keeps its reason" {
+    let s = with_videos(2)
+    update(mut s, .Export)
+    update(mut s, .Converted { outcome: .Failed { message: "falta ffmpeg; instala FFmpeg" } })
+    update(mut s, .Converted { outcome: .Failed { message: "disco lleno" } })
+    assert s.status == "0 videos exportados" && s.detail == "2 no se pudieron exportar"
+    assert s.level == 0.0
+    assert s.videos[0].note == "falta ffmpeg; instala FFmpeg" && s.videos[1].note == "disco lleno"
+}
+
+test "closing while exporting cancels first" {
+    let s = with_videos(2)
+    update(mut s, .Export)
+    s.requests = []
+    update(mut s, .Close)
+    assert s.requests == [Request.Cancel]
+    update(mut s, .Converted { outcome: .Cancelled })
+    assert s.requests == [Request.Cancel, Request.Quit]
+    let idle = with_videos(1)
+    update(mut idle, .Close)
+    assert idle.requests == [Request.Quit]
+}
+
+test "writes paths, times and long names" {
+    assert short_path("/home/ana/Vídeos/mp4", "/home/ana") == "~/Vídeos/mp4"
+    assert short_path("/home/anabel/x", "/home/ana") == "/home/anabel/x"
+    assert clock(38.59) == "0:39" && clock(3725.0) == "1:02:05"
+    assert shorten_middle("corto.MTS", 60.0, 80.0) == "corto.MTS"
+    let cut = shorten_middle("vídeo del cumpleaños de Íñigo.MTS", 330.0, 165.0)
+    assert cut.contains("…") && cut.starts_with("vídeo") && cut.ends_with(".MTS")
+}

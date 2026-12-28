@@ -1,0 +1,372 @@
+/// The child processes behind the window. Nothing here waits: each `poll` reads what there is
+/// and returns, so the window keeps drawing while they run.
+namespace transfuse_app
+
+/// The size of a thumbnail, in pixels. AVCHD is always shown as 16:9.
+pub const THUMB_W: u64 = 320
+pub const THUMB_H: u64 = 180
+const THUMB_BYTES: u64 = THUMB_W * THUMB_H * 4
+/// How many thumbnails are made at once.
+const PREVIEW_WIDTH: u64 = 3
+const PREVIEW_LIMIT_NS: u64 = 20_000_000_000
+/// How long one `poll` may spend walking folders.
+const SCAN_SLICE_NS: u64 = 4_000_000
+
+/// What a `poll` found out.
+pub enum Event {
+    Tell { msg: Msg }
+    /// The thumbnail of video `index`, as straight-alpha sRGB RGBA8, `THUMB_W` by `THUMB_H`.
+    Thumbnail { index: u64, seconds: f64, rgba: Vec<u8> }
+}
+
+/// A running child and what it has written so far.
+linear struct Proc {
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    out_open: bool
+    err_open: bool
+}
+
+linear struct PickJob { picker: Picker, proc: Proc }
+
+linear struct PreviewJob { index: u64, video: str, proc: Proc, started: u64, from_start: bool, seconds: f64 }
+
+linear struct ConvertJob { proc: Proc, part: str, reader: LineReader, outcome: Outcome }
+
+struct ScanJob { pending: Vec<str>, found: Vec<str> }
+
+struct Wanted { index: u64, video: str }
+
+pub linear struct Jobs {
+    converter: Option<str>
+    pick: Option<PickJob>
+    scan: Option<ScanJob>
+    convert: Option<ConvertJob>
+    previews: Vec<PreviewJob>
+    /// The previews still to start, the next one last.
+    wanted: Vec<Wanted>
+}
+
+/// `converter` is the `transfuse` binary, if there is one.
+pub fn Jobs.new(move converter: Option<str>) -> Jobs {
+    Jobs { converter: move converter, pick: .None, scan: .None, convert: .None, previews: Vec.new_linear<PreviewJob>(), wanted: [] }
+}
+
+pub fn Jobs.busy(j: Jobs) -> bool { j.scan.is_some() || j.pick.is_some() || j.convert.is_some() || j.previewing() }
+
+/// Whether thumbnails or folders are pending, which deserve quicker polls than the rest.
+pub fn Jobs.previewing(j: Jobs) -> bool { j.scan.is_some() || !j.wanted.is_empty() || !j.previews.is_empty_linear() }
+
+/// Starts what `request` asks for. `Quit` is the window's business and does nothing here.
+pub fn Jobs.start(mut j: Jobs, move request: Request, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Process } {
+    match move request {
+        .OpenPicker { picker, start } => {
+            try {
+                let proc = Proc.spawn(picker_command(picker, start), .Capture, .Null)?
+                PickJob.put(mut j.pick, .Some(PickJob { picker, proc: move proc }))
+            } catch {
+                std.sys.IoError { .. } => events.push(.Tell(.PickerMissing))
+            }
+        }
+        .Scan { paths } => {
+            let pending = move paths
+            pending.reverse()
+            j.scan = .Some(ScanJob { pending: move pending, found: [] })
+        }
+        .LoadPreviews { videos } => {
+            j.drop_previews()
+            let i = videos.len()
+            while i > 0 {
+                i -= 1
+                j.wanted.push(Wanted { index: i, video: videos[i].clone() })
+            }
+        }
+        .Convert { video, output } => j.start_convert(video, output, mut events)
+        .Cancel => j.cancel(mut events)
+        .Quit => {}
+    }
+}
+
+/// Reads what the children wrote and reports it in `events`.
+pub fn Jobs.poll(mut j: Jobs, mut events: Vec<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if move j.pick.take() is .Some(job) { PickJob.put(mut j.pick, PickJob.step(move job, mut events)) }
+    if move j.convert.take() is .Some(job) { ConvertJob.put(mut j.convert, ConvertJob.step(move job, mut events)) }
+    if move j.scan.take() is .Some(job) { j.scan = ScanJob.step(move job, mut events) }
+    let running = std.mem.replace(mut j.previews, Vec.new_linear<PreviewJob>())
+    while (try running.pop_linear()).ok() is .Some(job) {
+        if move PreviewJob.step(move job, mut events) is .Some(more) { j.previews.push_linear(move more) }
+    }
+    running.drain_with { move job => PreviewJob.abort(move job) }
+    while j.previews.len_linear() < PREVIEW_WIDTH && !j.wanted.is_empty() {
+        let next = j.wanted.pop() catch { NotFound { .. } => break }
+        if move PreviewJob.start(next.index, next.video, false, 0.0, mut events) is .Some(job) {
+            j.previews.push_linear(move job)
+        }
+    }
+}
+
+/// Kills everything that runs, and removes what the conversion left halfway.
+pub fn Jobs.close(move j: Jobs) needs { std.sys.Fs, std.sys.Process } {
+    let ignored: Vec<Event> = []
+    j.cancel(mut ignored)
+    let Jobs { pick, previews, convert, .. } = move j
+    if move pick is .Some(job) { PickJob.abort(move job) }
+    if move convert is .Some(job) { ConvertJob.abort(move job) }
+    previews.drain_with { move job => PreviewJob.abort(move job) }
+}
+
+/// The converter for the program at `exe`: beside it, or in the folder above.
+pub fn find_converter(exe: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(exe) catch { NotFound { .. } => return .None }
+    for place in [dir.clone(), std.path.parent(dir) ?? dir.clone()] {
+        let path = std.path.join(place, "transfuse")
+        if kind_of(path) == Option.Some(std.sys.FileKind.File) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The kdialog command that asks for `picker`, starting at `start`.
+pub fn picker_command(picker: Picker, start: str) -> std.sys.Command {
+    let cmd = std.sys.command("kdialog")
+    cmd.args = match picker {
+        .Videos => [
+            "--title", "Elegir videos", "--multiple", "--separate-output",
+            "--getopenfilename", start.clone(), "Videos AVCHD (*.mts *.MTS *.m2ts *.M2TS)",
+        ]
+        .Folder => ["--title", "Elegir carpeta con videos", "--getexistingdirectory", start.clone()]
+        .Output => ["--title", "Dónde guardar los MP4", "--getexistingdirectory", start.clone()]
+    }
+    cmd
+}
+
+/// The ffmpeg command that writes one frame of `video` to stdout as raw RGBA. The frame is one
+/// second in, past the shake of pressing the button, unless `from_start`.
+pub fn preview_command(video: str, from_start: bool) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-hide_banner", "-nostats", "-ss", if from_start { "0" } else { "1" }, "-i", "file:$video",
+        "-map", "0:V:0", "-frames:v", "1", "-vf", "yadif,scale=$THUMB_W:$THUMB_H",
+        "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
+    ]
+    cmd
+}
+
+priv fn Proc.spawn(cmd: std.sys.Command, move stdout: std.sys.Stream, move stderr: std.sys.Stream) -> Proc needs { std.sys.Process } fails { std.sys.IoError } {
+    let out_open = stdout is .Capture
+    let err_open = stderr is .Capture
+    // Its own group, so that killing it also kills the ffmpeg it runs.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: move stdout, stderr: move stderr, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options)?
+    Proc { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), out_open, err_open }
+}
+
+/// Takes what is ready on both pipes, and answers how the child ended once it has.
+priv fn Proc.pump(mut p: Proc) -> Option<std.sys.Exit> {
+    while p.out_open {
+        let n = p.child.read_stdout_within(mut p.out, 0) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut | .WouldBlock => break
+            _ => 0
+        }
+        if n == 0 { p.out_open = false }
+    }
+    while p.err_open {
+        let n = p.child.read_stderr_within(mut p.err, 0) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut | .WouldBlock => break
+            _ => 0
+        }
+        if n == 0 { p.err_open = false }
+    }
+    if p.out_open || p.err_open { return .None }
+    p.child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+}
+
+/// Kills the child and its whole group if they still run, and forgets it.
+priv fn Proc.abort(move p: Proc) needs { std.sys.Process } {
+    let Proc { child, .. } = move p
+    child.abort()
+}
+
+/// Leaves `next` in `slot`, killing the one it replaces.
+priv fn PickJob.put(mut slot: Option<PickJob>, move next: Option<PickJob>) needs { std.sys.Process } {
+    if move std.mem.replace(mut slot, move next) is .Some(old) { PickJob.abort(move old) }
+}
+
+priv fn PickJob.abort(move job: PickJob) needs { std.sys.Process } {
+    let PickJob { proc, .. } = move job
+    proc.abort()
+}
+
+priv fn PickJob.step(move job: PickJob, mut events: Vec<Event>) -> Option<PickJob> needs { std.sys.Process } {
+    let .Some(exit) = job.proc.pump() else { return .Some(move job) }
+    let paths: Vec<str> = []
+    // kdialog answers 1 when the person closes it without choosing.
+    if exit == (std.sys.Exit.Code { code: 0 }) {
+        let text = job.proc.out.to_str() ?? ""
+        for line in text.lines() {
+            if !line.is_empty() { paths.push(line.clone()) }
+        }
+    }
+    events.push(.Tell(.Picked { picker: job.picker, paths: move paths }))
+    PickJob.abort(move job)
+    .None
+}
+
+priv fn ScanJob.step(move job: ScanJob, mut events: Vec<Event>) -> Option<ScanJob> needs { std.sys.Clock, std.sys.Fs } {
+    let from = std.sys.Clock.now()
+    while (try job.pending.pop()).ok() is .Some(path) {
+        scan_one(path, mut job)
+        if std.sys.Clock.now() - from > SCAN_SLICE_NS && !job.pending.is_empty() { return .Some(move job) }
+    }
+    events.push(.Tell(.Found { videos: job.found.clone() }))
+    .None
+}
+
+/// Looks at `path`: a video is found, and a folder gives its videos by name and leaves its
+/// folders pending. What cannot be read is passed over, and links inside folders are not followed.
+priv fn scan_one(path: str, mut job: ScanJob) needs { std.sys.Fs } {
+    if kind_of(path) != Option.Some(std.sys.FileKind.Dir) {
+        if is_avchd(path) { job.found.push(path.clone()) }
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
+    entries.sort_by_key { e => e.name.clone() }
+    let folders: Vec<str> = []
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        if entry.kind == .Dir {
+            folders.push(move child)
+        } else if entry.kind == .File && is_avchd(child) {
+            job.found.push(move child)
+        }
+    }
+    folders.reverse()
+    job.pending.append_move(move folders)
+}
+
+/// Whether `path` has an AVCHD extension, in any case.
+pub fn is_avchd(path: str) -> bool {
+    let ext = std.path.extension(path) ?? ""
+    let lower = ext.lower()
+    lower == "mts" || lower == "m2ts"
+}
+
+priv fn PreviewJob.start(index: u64, video: str, from_start: bool, seconds: f64, mut events: Vec<Event>) -> Option<PreviewJob> needs { std.sys.Clock, std.sys.Process } {
+    try {
+        let proc = Proc.spawn(preview_command(video, from_start), .Capture, .Capture)?
+        Option.Some(PreviewJob { index, video: video.clone(), proc: move proc, started: std.sys.Clock.now(), from_start, seconds })
+    } catch {
+        std.sys.IoError { .. } => {
+            events.push(.Tell(.Previewed { index, preview: .Missing, seconds }))
+            .None
+        }
+    }
+}
+
+priv fn PreviewJob.step(move job: PreviewJob, mut events: Vec<Event>) -> Option<PreviewJob> needs { std.sys.Clock, std.sys.Process } {
+    let ended = job.proc.pump().is_some()
+    if !ended && std.sys.Clock.now() - job.started < PREVIEW_LIMIT_NS { return .Some(move job) }
+    let index = job.index
+    let from_start = job.from_start
+    let video = job.video.clone()
+    let log = std.path.OsPath.from_bytes(job.proc.err.view_of()).to_str_lossy()
+    let seconds = clock_after(log, "Duration: ") ?? job.seconds
+    let whole = job.proc.out.len() == THUMB_BYTES
+    let rgba = std.bytes.Bytes.into_vec(std.mem.replace(mut job.proc.out, std.bytes.Bytes.new()))
+    PreviewJob.abort(move job)
+    if whole {
+        events.push(.Thumbnail { index, seconds, rgba: move rgba })
+        return .None
+    }
+    // A video shorter than a second has nothing there.
+    if ended && !from_start { return PreviewJob.start(index, video, true, seconds, mut events) }
+    events.push(.Tell(.Previewed { index, preview: .Missing, seconds }))
+    .None
+}
+
+priv fn Jobs.drop_previews(mut j: Jobs) needs { std.sys.Process } {
+    j.wanted = []
+    let running = std.mem.replace(mut j.previews, Vec.new_linear<PreviewJob>())
+    running.drain_with { move job => PreviewJob.abort(move job) }
+}
+
+priv fn PreviewJob.abort(move job: PreviewJob) needs { std.sys.Process } {
+    let PreviewJob { proc, .. } = move job
+    proc.abort()
+}
+
+priv fn Jobs.start_convert(mut j: Jobs, video: str, output: str, mut events: Vec<Event>) needs { std.sys.Process } {
+    let .Some(converter) = j.converter else {
+        events.push(.Tell(.Converted { outcome: .Failed { message: "falta el conversor; compila transfuse" } }))
+        return
+    }
+    let cmd = std.sys.command(converter)
+    cmd.args = ["-o", output.clone(), "--", video.clone()]
+    try {
+        let proc = Proc.spawn(cmd, .Null, .Capture)?
+        let job = ConvertJob { proc: move proc, part: part_path(video, output), reader: LineReader.new(), outcome: .Done }
+        ConvertJob.put(mut j.convert, .Some(move job))
+    } catch {
+        std.sys.IoError { .. } => {
+            events.push(.Tell(.Converted { outcome: .Failed { message: "no se pudo abrir el conversor" } }))
+        }
+    }
+}
+
+/// Where the converter writes the MP4 of `video` until it is complete.
+pub fn part_path(video: str, output: str) -> str {
+    let name = std.path.file_name(video) ?? video.clone()
+    let target = std.path.with_extension(name, "mp4") ?? "$name.mp4"
+    std.path.join(output, "$target.transfuse-part")
+}
+
+/// Leaves `next` in `slot`, killing the one it replaces.
+priv fn ConvertJob.put(mut slot: Option<ConvertJob>, move next: Option<ConvertJob>) needs { std.sys.Process } {
+    if move std.mem.replace(mut slot, move next) is .Some(old) { ConvertJob.abort(move old) }
+}
+
+priv fn ConvertJob.abort(move job: ConvertJob) needs { std.sys.Process } {
+    let ConvertJob { proc, .. } = move job
+    proc.abort()
+}
+
+priv fn ConvertJob.step(move job: ConvertJob, mut events: Vec<Event>) -> Option<ConvertJob> needs { std.sys.Process } {
+    let ended = job.proc.pump()
+    let lines = job.reader.feed(job.proc.err.view_of())
+    job.proc.err.clear()
+    if ended.is_some() { lines.append_move(job.reader.finish()) }
+    let reached: Option<f64> = .None
+    for line in lines {
+        match parse_line(line) {
+            .Progress { seconds } => reached = .Some(seconds)
+            .Skipped => job.outcome = .Skipped
+            .Failed { message } => job.outcome = .Failed { message: message.clone() }
+            .Other => {}
+        }
+    }
+    if reached is .Some(seconds) { events.push(.Tell(.Progress { seconds })) }
+    let .Some(exit) = ended else { return .Some(move job) }
+    if exit != (std.sys.Exit.Code { code: 0 }) && job.outcome == .Done {
+        job.outcome = .Failed { message: "la conversión se interrumpió" }
+    }
+    events.push(.Tell(.Converted { outcome: job.outcome.clone() }))
+    ConvertJob.abort(move job)
+    .None
+}
+
+/// Stops the conversion. One that had already ended is reported as it ended.
+priv fn Jobs.cancel(mut j: Jobs, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(job) = j.convert.take() else { return }
+    let .Some(running) = ConvertJob.step(move job, mut events) else { return }
+    let ConvertJob { proc, part, .. } = move running
+    proc.abort()
+    // There is nothing to remove when the converter had not started to write.
+    std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => {} }
+    events.push(.Tell(.Converted { outcome: .Cancelled }))
+}

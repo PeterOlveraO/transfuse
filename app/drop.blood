@@ -1,0 +1,72 @@
+/// The blood drop: its outline, and the blood that rises inside it.
+namespace transfuse_app
+
+// The drop is drawn on a 128 by 128 square: a point at the top, two curves down to y = 82, and
+// half a circle of radius 42 under them.
+const DROP_TOP: f32 = 4.0
+const DROP_WAIST: f32 = 82.0
+const DROP_RADIUS: f32 = 42.0
+const DROP_BOTTOM: f32 = 124.0
+const DROP_X: f32 = 64.0
+/// Slices of the curves and of the half circle. Two triangles each, with one slice cut in two by
+/// the level, stay under the 128 triangles that a canvas draws.
+const CURVE_SLICES: u64 = 26
+const ROUND_SLICES: u64 = 28
+
+/// Where the surface of the blood is, from the top of the square, at `level` from 0 to 1.
+pub fn surface_y(level: f32) -> f32 { DROP_BOTTOM - (DROP_BOTTOM - DROP_TOP) * ui.clamp01(level) }
+
+/// The height and half width of the edge after `i` slices from the top.
+pub fn drop_edge(i: u64) -> (f32, f32) {
+    if i <= CURVE_SLICES {
+        let t = i.to_f32() / CURVE_SLICES.to_f32()
+        let u = 1.0 - t
+        let from_top = u * u * u + 3.0 * u * u * t
+        let y = from_top * DROP_TOP + 3.0 * u * t * t * 54.0 + t * t * t * DROP_WAIST
+        return (y, (1.0 - from_top) * DROP_RADIUS)
+    }
+    let angle = (i - CURVE_SLICES).to_f32() / ROUND_SLICES.to_f32() * 1.5707964
+    (DROP_WAIST + DROP_RADIUS * std.f32.sin(angle), DROP_RADIUS * std.f32.cos(angle))
+}
+
+/// Fills the drop, `size` points large, with `blood` up to `level` and `hollow` above it.
+pub fn paint_fill(mut c: ui.canvas.Ctx, size: f32, level: f32, blood: ui.Color, hollow: ui.Color) {
+    let k = size / 128.0
+    let surface = surface_y(level)
+    let above = drop_edge(0)
+    for i in 1..=CURVE_SLICES + ROUND_SLICES {
+        let below = drop_edge(i)
+        if surface > above.0 && surface < below.0 {
+            let part = (surface - above.0) / (below.0 - above.0)
+            let cut = (surface, above.1 + (below.1 - above.1) * part)
+            paint_slice(mut c, k, above, cut, hollow)
+            paint_slice(mut c, k, cut, below, blood)
+        } else {
+            paint_slice(mut c, k, above, below, if surface <= above.0 { blood } else { hollow })
+        }
+        above = below
+    }
+}
+
+priv fn paint_slice(mut c: ui.canvas.Ctx, k: f32, a: (f32, f32), b: (f32, f32), ink: ui.Color) {
+    let tl = ui.canvas.Pt.new((DROP_X - a.1) * k, a.0 * k)
+    let tr = ui.canvas.Pt.new((DROP_X + a.1) * k, a.0 * k)
+    let bl = ui.canvas.Pt.new((DROP_X - b.1) * k, b.0 * k)
+    let br = ui.canvas.Pt.new((DROP_X + b.1) * k, b.0 * k)
+    if a.1 > 0.0 { c.tri_solid(tl, tr, br, ink, 0) }
+    if b.1 > 0.0 { c.tri_solid(tl, br, bl, ink, 0) }
+}
+
+/// Draws the outline, which also hides the edges of the fill: those are not smoothed on Linux.
+/// `at` is the top left corner of the square.
+pub fn paint_outline(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, size: f32, st: ui.canvas.StrokeStyle) {
+    let k = size / 128.0
+    let middle = at.x + DROP_X * k
+    let waist = at.y + DROP_WAIST * k
+    let top = ui.canvas.Pt.new(middle, at.y + DROP_TOP * k)
+    for side in [-1.0f32, 1.0f32] {
+        let x = middle + side * DROP_RADIUS * k
+        c.cubic_bezier(top, top, ui.canvas.Pt.new(x, at.y + 54.0 * k), ui.canvas.Pt.new(x, waist), st)
+    }
+    c.arc(ui.canvas.Pt.new(middle, waist), DROP_RADIUS * k, 0.0, 3.1415927, st)
+}

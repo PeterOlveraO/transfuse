@@ -1,0 +1,17 @@
+namespace transfuse_app
+
+test "recognizes AVCHD by its extension" {
+    assert is_avchd("/a/00001.MTS") && is_avchd("b.m2ts") && is_avchd("b.Mts")
+    assert !is_avchd("/a/b.mp4") && !is_avchd("/a/mts") && !is_avchd("/a.mts/b")
+}
+
+test "names the unfinished file as the converter does" {
+    assert part_path("/v/00001.MTS", "/o") == "/o/00001.mp4.transfuse-part"
+    assert part_path("/v/a.b.mts", "/o") == "/o/a.b.mp4.transfuse-part"
+}
+
+test "asks kdialog for several videos, one per line" {
+    let cmd = picker_command(.Videos, "/v")
+    assert cmd.args.contains("--multiple") && cmd.args.contains("--separate-output")
+    assert picker_command(.Folder, "/v").args.contains("--getexistingdirectory")
+}

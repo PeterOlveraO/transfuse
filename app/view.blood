@@ -1,0 +1,242 @@
+/// Draws the window from the state.
+namespace transfuse_app
+
+const SIDE_W: f32 = 264.0
+const DROP_SIZE: f32 = 164.0
+const BUTTON_H: f32 = 40.0
+const PAGE_PAD: f32 = 28.0
+const PAGE_GAP: f32 = 32.0
+/// The line under the grid that says there is more below.
+const HINT_H: f32 = 30.0
+
+priv fn bg() -> ui.Color { ui.Color.from_rgb(0x0d0808, 1.0) }
+priv fn ink() -> ui.Color { ui.Color.from_rgb(0xefe6e4, 1.0) }
+priv fn quiet() -> ui.Color { ui.Color.from_rgb(0xa08f8d, 1.0) }
+priv fn blood() -> ui.Color { ui.Color.from_rgb(0xc1121f, 1.0) }
+priv fn hollow() -> ui.Color { ui.Color.from_rgb(0x1b0f10, 1.0) }
+priv fn alarm() -> ui.Color { ui.Color.from_rgb(0xff7a75, 1.0) }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let empty = s.videos.is_empty()
+    let page = v.style(ui.Style { bg: .Some(bg()), pad: ui.Insets.all(PAGE_PAD) })
+    // The size of the window is only read when there is a grid to fit in it.
+    let grid = if empty { Grid.fit(0, 0.0, 0.0) } else {
+        Grid.fit(s.videos.len(), v.width() - PAGE_PAD * 2.0 - SIDE_W - PAGE_GAP, v.height() - PAGE_PAD * 2.0 - HINT_H)
+    }
+    v.row("page", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: if empty { 0.0 } else { PAGE_GAP }, style: page }) { mut v =>
+        draw_side(s, mut v)
+        // The grid is there even when empty, so that its cards enter into something that exists.
+        v.col("grid", ui.Box { w: if empty { .Fixed(0.0) } else { .Fill }, align: .Center }) { mut v =>
+            draw_grid(s, grid, mut v)
+        }
+    }
+}
+
+priv fn draw_side(s: State, mut v: ui.View<Msg>) {
+    let side = v.style(ui.Style { transition: .Curve(motion.REFLOW.enter) })
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), align: .Center, style: side }) { mut v =>
+        let level = v.spring("level", s.level.to_f32(), motion.DRIFT)
+        v.canvas("drop", ui.Size.new(DROP_SIZE, DROP_SIZE)) { mut c, _ =>
+            paint_fill(mut c, DROP_SIZE, level, blood(), hollow())
+            paint_outline(mut c, ui.canvas.Pt.new(0.0, 0.0), DROP_SIZE, ui.canvas.StrokeStyle { width: 2.0, ink: blood() })
+        }
+        v.describe_range(s.level.to_f32(), 0.0, 1.0)
+        v.spacer("s1", .Fill, .Fixed(16.0))
+        let status = v.style(ui.Style { font: ui.Font.aligned(19.0, ui.FACE_REGULAR, .Center), color: .Some(ink()) })
+        v.text_box("status", s.status, .Fill, .Fixed(28.0), status)
+        v.describe_live_polite()
+        v.spacer("s2", .Fill, .Fixed(6.0))
+        // Room for three lines, so that nothing under it moves when the text changes.
+        v.col("detail", ui.Box { h: .Fixed(54.0) }) { mut v =>
+            centered_lines(mut v, s.detail, SIDE_W, 13.0, quiet())
+        }
+        v.spacer("s3", .Fill, .Fixed(10.0))
+        v.row("pick", ui.Box { gap: 10.0 }) { mut v =>
+            button(mut v, "videos", "Elegir videos", .Fill, false, !s.busy(), .PickVideos)
+            button(mut v, "folder", "Elegir carpeta", .Fill, false, !s.busy(), .PickFolder)
+        }
+        v.spacer("s4", .Fill, .Fixed(18.0))
+        v.row("place", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("where", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("label", "Guardar en", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(quiet()) }))
+                fitted(mut v, "path", short_path(s.output, s.home), SIDE_W - 96.0, 13.0, ink())
+            }
+            button(mut v, "change", "Cambiar", .Fixed(86.0), false, !s.busy(), .PickOutput)
+        }
+        v.spacer("s5", .Fill, .Fixed(18.0))
+        let exporting = s.phase == .Exporting
+        button(mut v, "export", if exporting { "Cancelar" } else { "Exportar a MP4" }, .Fill, !exporting, s.can_export(), .Export)
+    }
+}
+
+/// A button. The main one is red, and the others only have an outline.
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, primary: bool, enabled: bool, move msg: Msg) {
+    let edge = if primary { if enabled { 0xb01020u32 } else { 0x2a1517u32 } } else { if enabled { 0x4a2a2cu32 } else { 0x2a1b1cu32 } }
+    let fill = if primary { edge } else { 0x0d0808u32 }
+    let text = if primary { if enabled { 0xffffffu32 } else { 0x8d7d7bu32 } } else { if enabled { 0xefe6e4u32 } else { 0x6d5d5cu32 } }
+    let base = ui.Style {
+        font: ui.Font.aligned(13.5, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+        color: .Some(ui.Color.from_rgb(text, 1.0))
+        bg: .Some(ui.Color.from_rgb(fill, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(edge, 1.0))
+        radius: 6.0
+        // A text box over two lines tall is set from the top left on Linux: the padding leaves one.
+        pad: ui.Insets.xy(8.0, 10.0)
+        // The colors go from one state to the next instead of jumping.
+        transition: .Curve(motion.SETTLE.enter)
+    }
+    if !enabled {
+        let still = ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..base }
+        v.row(key, ui.Box { w, h: .Fixed(BUTTON_H), align: .Center, style: v.style(still) }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            // A text that hugs its line loses the tail of the g on Linux.
+            v.text_box("label", label, .Fill, .Fixed(20.0), v.style(ui.Style { font: base.font, color: base.color }))
+        }
+        return
+    }
+    let live = ui.Style {
+        hover_bg: .Some(ui.Color.from_rgb(if primary { 0xc8192a } else { 0x1d1112 }, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(if primary { 0x8f0c19 } else { 0x2a1517 }, 1.0))
+        hover_border: .Some(ui.Color.from_rgb(if primary { 0xc8192a } else { 0x7a2a30 }, 1.0))
+        ..base
+    }
+    v.button_box(key, label, w, .Fixed(BUTTON_H), v.style(live), move msg)
+}
+
+/// One line of text that loses its middle when it does not fit in `room` points.
+priv fn fitted(mut v: ui.View<Msg>, key: str, text: str, room: f32, size: f32, color: ui.Color) {
+    let font = ui.Font.sized(size, ui.FACE_REGULAR)
+    let shown = shorten_middle(text, v.measure_text(text, font), room)
+    v.text_box(key, shown, .Fixed(room), .Hug, v.style(ui.Style { font, color: .Some(color) }))
+    if shown != text { v.describe_label(text) }
+}
+
+/// Text in centered lines of at most `room` points. The renderer on Linux only centers a text
+/// that takes one line, so each line is a text of its own.
+priv fn centered_lines(mut v: ui.View<Msg>, text: str, room: f32, size: f32, color: ui.Color) {
+    let font = ui.Font.aligned(size, ui.FACE_REGULAR, .Center)
+    let style = v.style(ui.Style { font, color: .Some(color) })
+    let line = ""
+    let n: u64 = 0
+    for word in text.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && v.measure_text(longer, font) > room {
+            v.text_box("line$n", line, .Fill, .Fixed(18.0), style)
+            n += 1
+            line = word.clone()
+        } else {
+            line = longer
+        }
+    }
+    v.text_box("line$n", line, .Fill, .Fixed(18.0), style)
+}
+
+priv fn draw_grid(s: State, g: Grid, mut v: ui.View<Msg>) {
+    v.scroll("cards", ui.Box { w: .Fixed(g.view_w), h: .Fixed(g.view_h), gap: GRID_GAP }) { mut v =>
+        for row in 0..g.rows {
+            v.row_ix(row, ui.Box { gap: GRID_GAP }) { mut v =>
+                for i in row * g.columns..std.num.min<u64>((row + 1) * g.columns, s.videos.len()) {
+                    draw_card(s, i, g, mut v)
+                }
+            }
+        }
+    }
+    if g.scrolls() {
+        let hint = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(quiet()), pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } })
+        v.text_box("hint", "${s.videos.len()} videos. Desplázate para ver los demás", .Fill, .Fixed(HINT_H), hint)
+    }
+}
+
+priv fn draw_card(s: State, i: u64, g: Grid, mut v: ui.View<Msg>) {
+    let video = s.videos[i]
+    let enter = v.style(ui.Style { fade_enter: true, enter_dy: 10.0, transition: .Curve(motion.REFLOW.enter) })
+    v.col("${s.selection}-$i", ui.Box { w: .Fixed(g.card_w), h: .Fixed(g.card_h), style: enter }) { mut v =>
+        draw_thumb(video, s.calm, g, mut v)
+        v.spacer("s", .Fill, .Fixed(6.0))
+        fitted(mut v, "name", video.name, g.card_w, 13.0, ink())
+        let color = match video.stage {
+            .Failed => alarm()
+            .Exporting | .Done => ink()
+            _ => quiet()
+        }
+        fitted(mut v, "state", video.caption(), g.card_w, 12.0, color)
+    }
+}
+
+priv fn draw_thumb(video: Video, calm: bool, g: Grid, mut v: ui.View<Msg>) {
+    let edge = match video.stage {
+        .Exporting => blood()
+        .Failed => alarm().with_alpha(0.6)
+        _ => ui.Color.from_rgb(0x2a1b1c, 1.0)
+    }
+    let frame = v.style(ui.Style {
+        bg: .Some(hollow()), radius: 6.0, clip_children: true, border_w: 1.0, border: .Some(edge)
+        transition: .Curve(motion.SETTLE.enter)
+    })
+    let w = g.card_w
+    let h = g.thumb_h
+    v.stack("thumb", ui.Box { w: .Fixed(w), h: .Fixed(h), style: frame }) { mut v =>
+        match video.preview {
+            .Ready { image } => {
+                let fade = v.style(ui.Style { fade_enter: true, transition: .Curve(motion.DRIFT.enter) })
+                v.image_styled("still", ui.Size.new(w, h), image, fade)
+                v.describe_image("Imagen de ${video.name}")
+            }
+            _ => {
+                let waiting = video.preview == .Loading
+                v.canvas("blank", ui.Size.new(w, h)) { mut c, _ => paint_blank(mut c, waiting, calm) }
+                v.decorative()
+            }
+        }
+        match video.stage {
+            .Exporting => draw_progress(video.done.to_f32(), w, h, mut v)
+            .Done => {
+                let badge = v.style(ui.Style { fade_enter: true, pad: ui.Insets.all(8.0), transition: .Curve(motion.SETTLE.enter) })
+                v.col("done", ui.Box { style: badge }) { mut v =>
+                    v.decorative()
+                    let disc = v.style(ui.Style { bg: .Some(bg().with_alpha(0.85)), corners: .Circle, pad: ui.Insets.all(5.0) })
+                    v.col("disc", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: disc }) { mut v =>
+                        v.canvas("drop", ui.Size.new(18.0, 18.0)) { mut c, _ =>
+                            paint_fill(mut c, 18.0, 1.0, blood(), blood())
+                            paint_outline(mut c, ui.canvas.Pt.new(0.0, 0.0), 18.0, ui.canvas.StrokeStyle { width: 1.2, ink: blood() })
+                        }
+                    }
+                }
+            }
+            .Failed => {
+                // The reason, over the image it belongs to.
+                let veil = v.style(ui.Style { fade_enter: true, bg: .Some(bg().with_alpha(0.86)), pad: ui.Insets.all(10.0), transition: .Curve(motion.SETTLE.enter) })
+                v.col("why", ui.Box { h: .Fill, justify: .Center, style: veil }) { mut v =>
+                    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    // As many lines as fit, less what breaking them at the spaces wastes.
+                    let lines = std.f32.floor((h - 20.0) / 18.0)
+                    let note = shorten_middle(video.note, v.measure_text(video.note, font), (w - 20.0) * lines * 0.8)
+                    v.text_box("text", note, .Fill, .Hug, v.style(ui.Style { font, color: .Some(alarm()) }))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The bar along the bottom of the image, which grows as the video is exported.
+priv fn draw_progress(done: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let grown = v.spring("done", done, motion.DRIFT)
+    v.col("progress", ui.Box { h: .Fixed(h), justify: .End }) { mut v =>
+        v.describe_range(done, 0.0, 1.0)
+        let track = v.style(ui.Style { bg: .Some(bg().with_alpha(0.7)) })
+        v.row("track", ui.Box { h: .Fixed(5.0), style: track }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(w * grown), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(blood()) }) })
+        }
+    }
+}
+
+/// What a card shows without its image: a small drop, which breathes while the image is loading.
+priv fn paint_blank(mut c: ui.canvas.Ctx, waiting: bool, calm: bool) {
+    let size: f32 = 40.0
+    let at = ui.canvas.Pt.new((c.bounds.w - size) * 0.5, (c.bounds.h - size) * 0.5)
+    let drift = if waiting && !calm { ui.canvas.Drift.Breathe { period_ns: 1_400_000_000, low: 0.25 } } else { ui.canvas.Drift.Still }
+    let st = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.from_rgb(if waiting { 0x9a1a24 } else { 0x4a2a2c }, 1.0), drift }
+    paint_outline(mut c, at, size, st)
+}

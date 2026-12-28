@@ -1,0 +1,37 @@
+namespace transfuse_app
+
+test "never more than 4 columns or 2 visible rows" {
+    // (videos, rows, whether it scrolls)
+    let cases: Vec<(u64, u64, bool)> = [(1, 1, false), (4, 1, false), (5, 2, false), (8, 2, false), (20, 5, true)]
+    for case in cases {
+        for w in [780.0f32, 1400.0f32, 4000.0f32] {
+            let g = Grid.fit(case.0, w, 500.0)
+            assert g.columns == 4
+            assert g.rows == case.1
+            assert g.scrolls() == case.2
+            assert g.view_h <= g.card_h * 2.0 + GRID_GAP
+            assert g.view_w <= w
+        }
+    }
+}
+
+test "20 videos keep 3 rows below the fold" {
+    let g = Grid.fit(20, 780.0, 500.0)
+    let hidden = g.content_h - g.view_h
+    assert hidden == (g.card_h + GRID_GAP) * 3.0
+}
+
+test "no videos take no room" {
+    let g = Grid.fit(0, 780.0, 500.0)
+    assert g.rows == 0 && g.view_h == 0.0 && !g.scrolls()
+}
+
+test "a narrow area drops columns and a short one shrinks the cards" {
+    assert Grid.fit(8, 400.0, 500.0).columns == 2
+    assert Grid.fit(8, 100.0, 500.0).columns == 1
+    let short = Grid.fit(8, 1400.0, 340.0)
+    assert short.columns == 4 && short.view_h <= 340.0 && !short.scrolls()
+    // Too short even for the smallest cards: the view stays inside and scrolls.
+    let tiny = Grid.fit(8, 780.0, 200.0)
+    assert tiny.view_h == 200.0 && tiny.scrolls()
+}

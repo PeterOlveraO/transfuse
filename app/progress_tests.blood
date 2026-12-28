@@ -1,0 +1,42 @@
+namespace transfuse_app
+
+test "reads progress, skipped and error lines" {
+    assert parse_line("size=  1024KiB time=00:01:02.50 bitrate= 134.2kbits/s speed=40x") == Line.Progress(62.5)
+    assert parse_line("time=01:00:00.00") == Line.Progress(3600.0)
+    assert parse_line("  omitido: el MP4 ya existe") == Line.Skipped
+    assert parse_line("  error: ffmpeg falló: Invalid data") == Line.Failed("ffmpeg falló: Invalid data")
+    assert parse_line("/v/00001.MTS -> /o/00001.mp4") == Line.Other
+}
+
+test "ignores times that ffmpeg does not know" {
+    assert parse_line("size=0KiB time=N/A bitrate=N/A") == Line.Other
+    assert parse_line("time=-00:00:00.03 bitrate=N/A") == Line.Other
+    assert clock_after("  Duration: N/A, bitrate: N/A", "Duration: ") is .None
+    assert clock_after("  Duration: 00:00:38.59, start: 0.88", "Duration: ") == Option.Some(38.59)
+}
+
+test "a carriage return ends a line" {
+    let r = LineReader.new()
+    let lines = r.feed("a time=00:00:01.00\rb time=00:00:02.00\r  error: x\r\n\n")
+    assert lines == ["a time=00:00:01.00", "b time=00:00:02.00", "  error: x"]
+    assert r.finish().is_empty()
+}
+
+test "a line split between reads arrives whole" {
+    let r = LineReader.new()
+    let all = "size=1 time=00:00:03.25 x\r  error: falló el vídeo\n"
+    let lines: Vec<str> = []
+    for i in 0..all.len() {
+        let one: [u8; 1] = [all.byte(i)]
+        lines.append_move(r.feed(one))
+    }
+    assert lines.len() == 2
+    assert parse_line(lines[0]) == Line.Progress(3.25)
+    assert parse_line(lines[1]) == Line.Failed("falló el vídeo")
+}
+
+test "keeps the last line of a stream that closes without ending it" {
+    let r = LineReader.new()
+    assert r.feed("  error: corta").is_empty()
+    assert r.finish() == ["  error: corta"]
+}

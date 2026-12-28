@@ -1,0 +1,49 @@
+namespace transfuse_app
+
+pub const MAX_COLUMNS: u64 = 4
+pub const MAX_VISIBLE_ROWS: u64 = 2
+/// Space between cards, in points.
+pub const GRID_GAP: f32 = 14.0
+/// Height under the thumbnail for the name and the state.
+pub const CAPTION_H: f32 = 44.0
+const MIN_CARD_W: f32 = 150.0
+const MAX_CARD_W: f32 = 280.0
+
+/// Where the cards go. Every size is in points; `view_h` is the part that shows without scrolling.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    pub columns: u64
+    pub rows: u64
+    pub card_w: f32
+    pub card_h: f32
+    pub thumb_h: f32
+    pub view_w: f32
+    pub view_h: f32
+    pub content_h: f32
+}
+
+/// Lays `count` cards out in a `w` by `h` area: at most 4 columns, and at most 2 rows in view.
+/// A narrow area gets fewer columns, and a short one smaller cards.
+pub fn Grid.fit(count: u64, w: f32, h: f32) -> Grid {
+    let tracks: u64 = 1
+    while tracks < MAX_COLUMNS && span(tracks + 1, MIN_CARD_W) <= w { tracks += 1 }
+    let by_width = (w - GRID_GAP * (tracks - 1).to_f32()) / tracks.to_f32()
+    let by_height = ((h - GRID_GAP) / 2.0 - CAPTION_H) * 16.0 / 9.0
+    let room = std.num.min<f32>(by_width, std.num.min<f32>(by_height, MAX_CARD_W))
+    let card_w = std.f32.floor(std.num.max<f32>(room, std.num.min<f32>(MIN_CARD_W, by_width)))
+    let thumb_h = std.f32.floor(card_w * 9.0 / 16.0)
+    let card_h = thumb_h + CAPTION_H
+    let rows = (count + tracks - 1) / tracks
+    let content_h = span(rows, card_h)
+    let view_h = std.num.min<f32>(span(std.num.min<u64>(rows, MAX_VISIBLE_ROWS), card_h), std.num.max<f32>(h, 0.0))
+    Grid { columns: tracks, rows, card_w, card_h, thumb_h, view_w: span(tracks, card_w), view_h, content_h }
+}
+
+/// Whether some rows only show by scrolling.
+pub fn Grid.scrolls(g: Grid) -> bool { g.content_h > g.view_h + 0.5 }
+
+/// The length of `n` pieces of `size` with the gap between them.
+priv fn span(n: u64, size: f32) -> f32 {
+    if n == 0 { return 0.0 }
+    size * n.to_f32() + GRID_GAP * (n - 1).to_f32()
+}

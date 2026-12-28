@@ -1,0 +1,149 @@
+namespace transfuse_app
+
+struct Harness {
+    s: State
+    w: ui.Scene<Msg>
+    now: u64 = 0
+}
+
+/// The window at its initial size, with `n` videos chosen.
+fn harness(n: u64) -> Harness {
+    let s = State { output: "/home/ana/Vídeos/mp4", home: "/home/ana" }
+    if n > 0 {
+        add_paths(mut s, ["/v"])
+        update(mut s, .Found { videos: ["/v/$i.MTS" for i in 0..n] })
+        s.requests = []
+    }
+    Harness { s: move s, w: ui.Scene.open<Msg>(1024, 1120.0, 600.0) }
+}
+
+/// Draws frames for `ms`, as the display would.
+fn Harness.run(mut h: Harness, ms: u64) {
+    let shell = ui.FakeShell {}
+    for _ in 0..ms / 16 + 1 {
+        h.now += 16_000_000
+        h.w.input_with(mut h.s, .Tick { now_ns: h.now }, draw, on)
+        let _ = h.w.step_with(h.s, mut shell, ui.OutlineText {}, draw)
+    }
+}
+
+fn Harness.tell(mut h: Harness, move msg: Msg) {
+    update(mut h.s, move msg)
+    h.w.invalidate()
+    h.run(1500)
+}
+
+/// Where a node is, or nowhere.
+fn Harness.at(h: Harness, id: ui.Id) -> ui.Rect { h.w.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg)
+    move cmds
+}
+
+fn side(name: str) -> ui.Id { ui.key("page").child("side").child(name) }
+fn cards() -> ui.Id { ui.key("page").child("grid").child("cards") }
+fn card(i: u64, columns: u64) -> ui.Id { cards().index(i / columns).child("1-$i") }
+
+test "the bar of a card grows with its export" {
+    let h = harness(2)
+    h.run(1000)
+    h.tell(.Previewed { index: 0, preview: .Missing, seconds: 10.0 })
+    h.tell(.Export)
+    h.tell(.Progress { seconds: 5.0 })
+    let bar = card(0, 2).child("thumb").child("progress").child("track")
+    let track = h.at(bar)
+    let fill = h.at(bar.child("fill"))
+    assert track.w > 100.0
+    assert std.f32.abs(fill.w - track.w * 0.5) < 1.0
+}
+
+test "shows at most four columns and two rows, and scrolls the rest" {
+    for (n, columns, rows, scrolls) in [(1u64, 1u64, 1u64, false), (4, 4, 1, false), (5, 4, 2, false), (8, 4, 2, false), (20, 4, 5, true)] {
+        let h = harness(n)
+        h.run(1500)
+        let view = h.at(cards())
+        let inside: u64 = 0
+        let xs: Vec<f32> = []
+        let ys: Vec<f32> = []
+        for i in 0..n {
+            let at = h.at(card(i, columns))
+            assert at.w >= MIN_CARD_W
+            if !xs.contains(at.x) { xs.push(at.x) }
+            if !ys.contains(at.y) { ys.push(at.y) }
+            if at.y >= view.y - 0.5 && at.y + at.h <= view.y + view.h + 0.5 { inside += 1 }
+        }
+        assert xs.len() == columns
+        assert ys.len() == rows
+        assert inside == std.num.min<u64>(n, 8)
+        assert h.w.rect_of(ui.key("page").child("grid").child("hint")).is_some() == scrolls
+        assert view.x + view.w <= 1120.0 && view.y + view.h <= 600.0
+    }
+}
+
+test "the wheel reaches the last row" {
+    let h = harness(20)
+    h.run(1500)
+    let view = h.at(cards())
+    for _ in 0..20 {
+        h.w.input_with(mut h.s, .Wheel { x: view.x + 20.0, y: view.y + 20.0, dx: 0.0, dy: 200.0 }, draw, on)
+        h.run(100)
+    }
+    h.run(1500)
+    let last = h.at(card(19, 4))
+    assert last.y >= view.y && last.y + last.h <= view.y + view.h + 0.5
+}
+
+test "the buttons ask for their work, and the locked ones do not" {
+    let h = harness(0)
+    h.run(100)
+    h.w.input_with(mut h.s, .Activate { id: side("export") }, draw, on)
+    assert h.s.requests.is_empty()
+    h.w.input_with(mut h.s, .Activate { id: side("pick").child("videos") }, draw, on)
+    assert h.s.requests == [Request.OpenPicker { picker: .Videos, start: "/home/ana/Vídeos" }]
+    h.run(100)
+    h.w.input_with(mut h.s, .Activate { id: side("pick").child("folder") }, draw, on)
+    assert h.s.requests.len() == 1
+}
+
+test "the main button exports and then cancels" {
+    let h = harness(2)
+    h.run(100)
+    h.w.input_with(mut h.s, .Activate { id: side("export") }, draw, on)
+    assert h.s.requests == [Request.Convert { video: "/v/0.MTS", output: "/home/ana/Vídeos/mp4" }]
+    h.run(100)
+    h.w.input_with(mut h.s, .Activate { id: side("export") }, draw, on)
+    assert h.s.requests.len() == 2 && h.s.requests[1] == .Cancel
+}
+
+test "nothing moves once everything has settled" {
+    let h = harness(5)
+    h.run(200)
+    // The images are loading, so their drops breathe.
+    assert h.w.wants_frame()
+    for i in 0..5u64 { update(mut h.s, .Previewed { index: i, preview: .Missing, seconds: 3.0 }) }
+    h.w.invalidate()
+    h.run(3000)
+    assert !h.w.wants_frame()
+    h.tell(.Export)
+    h.tell(.Progress { seconds: 1.0 })
+    h.run(3000)
+    assert !h.w.wants_frame()
+}
+
+test "less motion means none while loading" {
+    let h = harness(5)
+    h.s.calm = true
+    h.w.prefer(.Reduced)
+    h.run(3000)
+    assert !h.w.wants_frame()
+}
+
+test "every size of the level fits in the canvas" {
+    for i in 0..=100u64 {
+        let y = surface_y(i.to_f32() / 100.0)
+        assert y >= DROP_TOP && y <= DROP_BOTTOM
+    }
+    // Two triangles for each slice, and two more for the one that the level cuts.
+    assert (CURVE_SLICES + ROUND_SLICES) * 2 + 2 <= 128
+}

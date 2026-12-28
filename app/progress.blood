@@ -1,0 +1,74 @@
+namespace transfuse_app
+
+/// What one line of the converter's stderr says.
+@derive(std.Eq, std.Show)
+pub enum Line {
+    Progress { seconds: f64 }
+    Skipped
+    Failed { message: str }
+    Other
+}
+
+/// Cuts a byte stream into lines. ffmpeg ends its progress lines with `\r`, so both `\r` and
+/// `\n` end one; a line split between two reads is kept until its end arrives.
+pub struct LineReader { priv rest: std.bytes.Bytes }
+
+pub fn LineReader.new() -> LineReader { LineReader { rest: std.bytes.Bytes.new() } }
+
+/// The lines that `bytes` completes, without the empty ones.
+pub fn LineReader.feed(mut r: LineReader, bytes: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for b in bytes {
+        if b == '\r' || b == '\n' {
+            r.end_line(mut lines)
+        } else {
+            r.rest.push_byte(b)
+        }
+    }
+    lines
+}
+
+/// The last line, when the stream closed without ending it.
+pub fn LineReader.finish(mut r: LineReader) -> Vec<str> {
+    let lines: Vec<str> = []
+    r.end_line(mut lines)
+    lines
+}
+
+priv fn LineReader.end_line(mut r: LineReader, mut lines: Vec<str>) {
+    if r.rest.is_empty() { return }
+    lines.push(std.path.OsPath.from_bytes(r.rest.view_of()).to_str_lossy())
+    r.rest.clear()
+}
+
+/// Reads one line written by `transfuse` or by the ffmpeg it runs.
+pub fn parse_line(line: str) -> Line {
+    if line.starts_with("  omitido: ") { return .Skipped }
+    if line.starts_with("  error: ") {
+        return .Failed(line["  error: ".len()..].trim())
+    }
+    match clock_after(line, "time=") {
+        .Some(seconds) => .Progress(seconds)
+        .None => .Other
+    }
+}
+
+/// The `HH:MM:SS.xx` that follows `label` in `line`, in seconds. ffmpeg writes `N/A` when it
+/// does not know, and a negative time before the first frame; neither is an answer.
+pub fn clock_after(line: str, label: str) -> Option<f64> {
+    let at = line.find(label) catch { NotFound { .. } => return .None }
+    let from = at + label.len()
+    let end = from
+    while end < line.len() && is_clock_byte(line.byte(end)) { end += 1 }
+    let digits = line[from..end].clone()
+    let parts = digits.split(":")
+    if parts.len() != 3 { return .None }
+    try {
+        let hours = std.num.parse_u64(parts[0])?
+        let minutes = std.num.parse_u64(parts[1])?
+        let seconds = std.num.parse_f64(parts[2])?
+        Option.Some((hours * 60 + minutes).to_f64() * 60.0 + seconds)
+    } catch { _ => .None }
+}
+
+priv fn is_clock_byte(b: u8) -> bool { b == ':' || b == '.' || (b >= '0' && b <= '9') }

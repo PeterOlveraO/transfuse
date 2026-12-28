@@ -10,7 +10,6 @@ a AAC para que se reproduzca en casi cualquier equipo.
 ## Requisitos
 
 - [FFmpeg](https://ffmpeg.org) (`ffmpeg` y `ffprobe` en el `PATH`)
-- Para la ventana: Python 3, GTK 3 y PyGObject (`python3-gi` y `gir1.2-gtk-3.0` en Debian)
 - Para compilar: [Blood](https://github.com/anomalyco/blood) 0.0.26 y Clang 16 o posterior
 
 Solo se ha probado en Linux x86-64. Blood está en pre-alpha.
@@ -23,15 +22,31 @@ blood build -o transfuse
 
 ## Ventana
 
+Está hecha en Blood, en [`app/`](app), y usa el comando `transfuse`, así que primero hay que
+compilarlo. Muestra una vista previa de cada video y el avance de la exportación.
+
+Además de lo anterior necesita, en Debian:
+
 ```sh
-./ui/transfuse_ui.py
+sudo apt install libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+  libfontconfig-dev libfreetype-dev libharfbuzz-dev kdialog
 ```
 
-Arrastra tus videos o una carpeta, elige dónde guardar y pulsa "Exportar a MP4". Para tenerla en
-el menú de aplicaciones, ejecuta `./ui/instalar-acceso.sh`. Si después mueves la carpeta del
-proyecto, ejecútalo otra vez.
+También necesita [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, con
+`include/webgpu` en `/usr/local/include` y `libwgpu_native.so` en `/usr/local/lib`, y un
+controlador de Vulkan. Sin wgpu-native compila, pero la ventana no abre.
 
-La ventana está hecha con GTK 3 y usa el comando `transfuse`, así que primero hay que compilarlo.
+```sh
+cd app
+blood build -o transfuse-app
+./transfuse-app
+```
+
+`./app/instalar-acceso.sh` la agrega al menú de aplicaciones. Si después mueves la carpeta del
+proyecto, ejecútalo otra vez. En Linux no se pueden arrastrar videos a la ventana, porque la
+interfaz de Blood todavía no lo admite.
+
+En `ui/` queda la ventana anterior, hecha con GTK 3 y Python: `./ui/transfuse_ui.py`.
 
 ## Terminal
 

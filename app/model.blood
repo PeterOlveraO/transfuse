@@ -1,0 +1,360 @@
+namespace transfuse_app
+
+pub const EMPTY_STATUS: str = "Elige tus videos"
+pub const EMPTY_DETAIL: str = "Archivos .MTS o .M2TS, o la carpeta que los contiene"
+
+/// What a kdialog window was opened for.
+@derive(Copy, Eq, Show)
+pub enum Picker { Videos, Folder, Output }
+
+/// The still image of a video.
+@derive(Copy, Eq)
+pub enum Preview {
+    Loading
+    Ready { image: ui.ImageId }
+    Missing
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Waiting, Exporting, Done, Skipped, Failed, Cancelled }
+
+pub struct Video {
+    pub path: str
+    pub name: str
+    /// How long it lasts, or 0 while that is unknown.
+    pub seconds: f64 = 0.0
+    /// How much of it has been exported, from 0 to 1.
+    pub done: f64 = 0.0
+    pub preview: Preview = Preview.Loading
+    pub stage: Stage = Stage.Waiting
+    /// Why it failed.
+    pub note: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Picking, Scanning, Exporting }
+
+/// How one conversion ended.
+@derive(std.Eq, std.Show)
+pub enum Outcome { Done, Skipped, Failed { message: str }, Cancelled }
+
+pub enum Msg {
+    // From the window.
+    PickVideos
+    PickFolder
+    PickOutput
+    /// The main button: exports, or cancels the export that is running.
+    Export
+    Close
+    // From the child processes.
+    Picked { picker: Picker, paths: Vec<str> }
+    PickerMissing
+    Found { videos: Vec<str> }
+    Previewed { index: u64, preview: Preview, seconds: f64 }
+    Progress { seconds: f64 }
+    Converted { outcome: Outcome }
+}
+
+/// Work that `update` asks for and `Jobs` does.
+@derive(std.Eq, std.Show)
+pub enum Request {
+    OpenPicker { picker: Picker, start: str }
+    Scan { paths: Vec<str> }
+    /// Drops the previews of the last selection and makes these.
+    LoadPreviews { videos: Vec<str> }
+    Convert { video: str, output: str }
+    Cancel
+    Quit
+}
+
+pub struct State {
+    pub videos: Vec<Video> = []
+    /// Counts selections, so that the cards of a new one enter as new.
+    pub selection: u64 = 0
+    pub output: str
+    pub home: str
+    pub status: str = EMPTY_STATUS
+    pub detail: str = EMPTY_DETAIL
+    pub phase: Phase = Phase.Idle
+    pub current: u64 = 0
+    /// How full the drop is, from 0 to 1.
+    pub level: f64 = 0.0
+    pub cancelled: bool = false
+    pub closing: bool = false
+    /// Whether the desktop asks for less motion.
+    pub calm: bool = false
+    pub requests: Vec<Request> = []
+}
+
+/// The only place where the state changes. It does no I/O: that is left in `s.requests`.
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .PickVideos => open_picker(mut s, .Videos)
+        .PickFolder => open_picker(mut s, .Folder)
+        .PickOutput => open_picker(mut s, .Output)
+        .Export => {
+            if s.phase == .Exporting { cancel(mut s) } else { start(mut s) }
+        }
+        .Close => {
+            s.closing = true
+            if s.phase == .Exporting { cancel(mut s) } else { s.requests.push(.Quit) }
+        }
+        .Picked { picker, paths } => {
+            if s.phase == .Picking { s.phase = .Idle }
+            if picker == .Output {
+                if !paths.is_empty() { s.output = paths[0].clone() }
+            } else {
+                add_paths(mut s, move paths)
+            }
+        }
+        .PickerMissing => {
+            s.phase = .Idle
+            say(mut s, "Falta kdialog", "Sin él no se pueden elegir archivos. Instálalo con: sudo apt install kdialog")
+        }
+        .Found { videos } => {
+            s.phase = .Idle
+            set_videos(mut s, move videos)
+        }
+        .Previewed { index, preview, seconds } => {
+            if index < s.videos.len() {
+                s.videos[index].preview = preview
+                s.videos[index].seconds = seconds
+            }
+        }
+        .Progress { seconds } => {
+            if s.phase == .Exporting && !s.cancelled {
+                let length = s.videos[s.current].seconds
+                if length > 0.0 {
+                    let done = std.num.min<f64>(seconds / length, 1.0)
+                    s.videos[s.current].done = std.num.max<f64>(s.videos[s.current].done, done)
+                }
+                raise_level(mut s)
+            }
+        }
+        .Converted { outcome } => {
+            if s.phase == .Exporting { finish_video(mut s, move outcome) }
+        }
+    }
+}
+
+/// Whether the selection and the destination are locked.
+pub fn State.busy(s: State) -> bool { s.phase != .Idle }
+
+/// Whether the main button does something.
+pub fn State.can_export(s: State) -> bool {
+    match s.phase {
+        .Idle => !s.videos.is_empty()
+        .Exporting => !s.cancelled
+        _ => false
+    }
+}
+
+/// Opens the videos at `paths`, which may be folders.
+pub fn add_paths(mut s: State, move paths: Vec<str>) {
+    if s.phase != .Idle || paths.is_empty() { return }
+    s.phase = .Scanning
+    say(mut s, "Buscando videos", "")
+    s.requests.push(.Scan { paths: move paths })
+}
+
+priv fn say(mut s: State, status: str, detail: str) {
+    s.status = status.clone()
+    s.detail = detail.clone()
+}
+
+priv fn open_picker(mut s: State, picker: Picker) {
+    if s.phase != .Idle { return }
+    s.phase = .Picking
+    // The folder that will hold the MP4 may not exist yet; its parent is a better place to start.
+    let start = if picker == .Output { s.output.clone() } else { std.path.parent(s.output) ?? s.home.clone() }
+    s.requests.push(.OpenPicker { picker, start })
+}
+
+priv fn set_videos(mut s: State, move paths: Vec<str>) {
+    let seen: Set<str> = Set.new()
+    s.videos = []
+    for path in paths {
+        if seen.insert(path.clone()) {
+            s.videos.push(Video { path: path.clone(), name: std.path.file_name(path) ?? path.clone() })
+        }
+    }
+    s.selection += 1
+    s.level = 0.0
+    s.requests.push(.LoadPreviews { videos: [v.path.clone() for v in s.videos] })
+    if s.videos.is_empty() {
+        say(mut s, "No hay videos AVCHD ahí", "Busca archivos .MTS o .M2TS")
+    } else {
+        let ready = plural(s.videos.len(), "video listo", "videos listos")
+        say(mut s, ready, "")
+    }
+}
+
+priv fn start(mut s: State) {
+    if !s.can_export() { return }
+    for i in 0..s.videos.len() {
+        s.videos[i].stage = .Waiting
+        s.videos[i].note = ""
+        s.videos[i].done = 0.0
+    }
+    s.phase = .Exporting
+    s.cancelled = false
+    s.level = 0.0
+    export_video(mut s, 0)
+}
+
+priv fn export_video(mut s: State, index: u64) {
+    s.current = index
+    s.videos[index].stage = .Exporting
+    let detail = "${index + 1} de ${s.videos.len()}"
+    say(mut s, "Exportando", detail)
+    s.requests.push(.Convert { video: s.videos[index].path.clone(), output: s.output.clone() })
+}
+
+priv fn cancel(mut s: State) {
+    if s.cancelled { return }
+    s.cancelled = true
+    s.requests.push(.Cancel)
+}
+
+priv fn finish_video(mut s: State, move outcome: Outcome) {
+    let i = s.current
+    // A failure while cancelling is only the conversion being interrupted.
+    let interrupted = outcome is .Cancelled || (s.cancelled && outcome is .Failed(_))
+    if interrupted {
+        s.videos[i].stage = .Cancelled
+    } else {
+        s.videos[i].done = 1.0
+        match outcome {
+            .Done => s.videos[i].stage = .Done
+            .Skipped => s.videos[i].stage = .Skipped
+            .Failed { message } => {
+                s.videos[i].stage = .Failed
+                // The card already says which video it is, and the path would fill it.
+                s.videos[i].note = message.replace("file:${s.videos[i].path}: ", "").replace(s.videos[i].path, s.videos[i].name)
+            }
+            .Cancelled => {}
+        }
+        raise_level(mut s)
+    }
+    if !s.cancelled && !interrupted && i + 1 < s.videos.len() {
+        export_video(mut s, i + 1)
+    } else {
+        finish_export(mut s)
+    }
+}
+
+priv fn finish_export(mut s: State) {
+    s.phase = .Idle
+    if s.closing {
+        s.requests.push(.Quit)
+        return
+    }
+    let done = s.count(.Done)
+    let exported = plural(done, "video exportado", "videos exportados")
+    if s.cancelled {
+        s.level = 0.0
+        say(mut s, "Exportación cancelada", "$exported antes de cancelar")
+        return
+    }
+    let notes: Vec<str> = []
+    let skipped = s.count(.Skipped)
+    if skipped > 0 {
+        notes.push(plural(skipped, "ya existía y no se reemplazó", "ya existían y no se reemplazaron"))
+    }
+    let failed = s.count(.Failed)
+    if failed > 0 {
+        notes.push(plural(failed, "no se pudo exportar", "no se pudieron exportar"))
+        if done == 0 { s.level = 0.0 }
+    }
+    say(mut s, exported, std.text.join(notes, ". "))
+}
+
+/// How many videos are at `stage`.
+pub fn State.count(s: State, stage: Stage) -> u64 {
+    let n: u64 = 0
+    for v in s.videos {
+        if v.stage == stage { n += 1 }
+    }
+    n
+}
+
+/// Moves the level up to what is exported, each video weighing what it lasts. One whose length
+/// is unknown weighs the average. A length that arrives late never makes the level go down.
+priv fn raise_level(mut s: State) {
+    let known: f64 = 0.0
+    let measured: u64 = 0
+    for v in s.videos {
+        if v.seconds > 0.0 {
+            known += v.seconds
+            measured += 1
+        }
+    }
+    let average = if measured > 0 { known / measured.to_f64() } else { 1.0 }
+    let whole: f64 = 0.0
+    let exported: f64 = 0.0
+    for v in s.videos {
+        let weight = if v.seconds > 0.0 { v.seconds } else { average }
+        whole += weight
+        exported += weight * v.done
+    }
+    if whole > 0.0 { s.level = std.num.max<f64>(s.level, std.num.min<f64>(exported / whole, 1.0)) }
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { "$n $one" } else { "$n $many" }
+}
+
+/// `path` with the home folder written as `~`.
+pub fn short_path(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("$home/") { return "~${path[home.len()..]}" }
+    path.clone()
+}
+
+/// What a card says under the name of its video.
+pub fn Video.caption(v: Video) -> str {
+    match v.stage {
+        .Waiting => if v.seconds > 0.0 { clock(v.seconds) } else { "" }
+        .Exporting => "exportando"
+        .Done => "listo"
+        .Skipped => "ya existía"
+        .Failed => "no se pudo exportar"
+        .Cancelled => "cancelado"
+    }
+}
+
+/// `seconds` as `m:ss`, or `h:mm:ss` from one hour on.
+pub fn clock(seconds: f64) -> str {
+    let all = (seconds + 0.5).to_u64()
+    let tail = two(all % 60)
+    let minutes = all / 60
+    if minutes < 60 { return "$minutes:$tail" }
+    "${minutes / 60}:${two(minutes % 60)}:$tail"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `text` without its middle when it is wider than `room`, given that all of it takes `width`.
+pub fn shorten_middle(text: str, width: f32, room: f32) -> str {
+    if width <= room || !(width > 0.0) { return text.clone() }
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    let keep = (length.to_f32() * std.num.max<f32>(room, 0.0) / width * 0.94).to_u64()
+    if keep < 3 { return "…" }
+    let tail = (keep - 1) / 2
+    let head = keep - 1 - tail
+    let cut_from = byte_of_char(text, head)
+    let cut_to = byte_of_char(text, length - tail)
+    "${text[..cut_from]}…${text[cut_to..]}"
+}
+
+/// Where the character number `n` of `text` starts.
+priv fn byte_of_char(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..n {
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    at
+}

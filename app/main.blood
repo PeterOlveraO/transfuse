@@ -1,0 +1,138 @@
+namespace transfuse_app
+
+const TITLE: str = "Transfuse"
+/// The renderer on Linux holds 256 images.
+const MAX_THUMBNAILS: u64 = 256
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } { run() }
+}
+
+/// Opens the window and keeps it until it closes. Answers the exit status.
+fn run() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let s = State {
+        output: std.path.join(videos_folder(read_config(config, "user-dirs.dirs"), home), "mp4")
+        home
+        calm: animations_off(read_config(config, "kdeglobals"))
+    }
+    open_arguments(std.os.args(), mut s)
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let jobs = Jobs.new(find_converter(exe))
+    let images: Vec<ui.ImageId> = []
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    let opened = false
+    while runner.next(mut s, declare_window, draw_window, on_message) {
+        if !runner.is_open(ui.app.MAIN) { break }
+        opened = true
+        serve(mut s, mut jobs, mut runner, mut images)
+        runner.set_idle_wait_ms(if jobs.previewing() { 25 } else if jobs.busy() { 80 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+    }
+    // Nothing keeps running after the window, however it closed.
+    jobs.close()
+    runner.close()
+    if opened { return 0 }
+    std.sys.Stdio.eprintln("transfuse: no se pudo abrir la ventana; hacen falta Wayland o X11 y Vulkan")
+    2
+}
+
+fn declare_window(s: State, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
+    shell.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1120.0, 600.0), min: .Some(ui.Size.new(700.0, 540.0)) }
+        motion: if s.calm { .Reduced } else { .Full }
+    })
+    shell.on_close(.Close)
+}
+
+fn draw_window(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+fn on_message(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { update(mut s, move msg) }
+
+/// Starts what the state asked for and hands it back what the children found out, until there is
+/// nothing left to do without waiting.
+fn serve(mut s: State, mut jobs: Jobs, mut runner: ui.app.Runner<ui.app.Main, Msg>, mut images: Vec<ui.ImageId>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let events: Vec<Event> = []
+    let requests = std.mem.replace(mut s.requests, [])
+    let changed = false
+    loop {
+        for request in move requests {
+            if request is .Quit { runner.request_quit() }
+            if request is .LoadPreviews(_) { release_images(mut runner, mut images) }
+            jobs.start(move request, mut events)
+        }
+        jobs.poll(mut events)
+        if events.is_empty() { break }
+        for event in move events {
+            match move event {
+                .Tell { msg } => update(mut s, move msg)
+                .Thumbnail { index, seconds, rgba } => {
+                    let image = upload(mut runner, rgba, mut images)
+                    let preview = if image.is_none() { Preview.Missing } else { Preview.Ready { image } }
+                    update(mut s, .Previewed { index, preview, seconds })
+                }
+            }
+        }
+        changed = true
+        events = []
+        requests = std.mem.replace(mut s.requests, [])
+    }
+    if changed { runner.invalidate(ui.app.MAIN) }
+}
+
+fn upload(mut runner: ui.app.Runner<ui.app.Main, Msg>, rgba: Vec<u8>, mut images: Vec<ui.ImageId>) -> ui.ImageId needs { ui.WindowHost } {
+    let image = ui.ImageId.none()
+    if images.len() >= MAX_THUMBNAILS { return image }
+    let _ = runner.with_window(ui.app.MAIN) { mut w => image = w.upload_image(rgba, THUMB_W, THUMB_H) }
+    if !image.is_none() { images.push(image) }
+    image
+}
+
+fn release_images(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut images: Vec<ui.ImageId>) needs { ui.WindowHost } {
+    let _ = runner.with_window(ui.app.MAIN) { mut w =>
+        for image in images { w.release_image(image) }
+    }
+    images = []
+}
+
+/// Reads `[-o CARPETA] [ARCHIVO_O_CARPETA...]`, so that a file manager can open videos here.
+fn open_arguments(args: Vec<str>, mut s: State) {
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--salida") && i + 1 < args.len() {
+            i += 1
+            s.output = args[i].clone()
+        } else {
+            paths.push(args[i].clone())
+        }
+        i += 1
+    }
+    add_paths(mut s, move paths)
+}
+
+fn read_config(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, name)) catch { _ => "" }
+}
+
+/// The Videos folder of the desktop, from the text of `user-dirs.dirs`, or `home`.
+pub fn videos_folder(config: str, home: str) -> str {
+    for line in config.lines() {
+        if !line.starts_with("XDG_VIDEOS_DIR=") { continue }
+        let quoted = line["XDG_VIDEOS_DIR=".len()..].clone()
+        let value = quoted.trim().replace("\"", "").replace("$$HOME", home)
+        if !value.is_empty() { return value }
+    }
+    home.clone()
+}
+
+/// Whether KDE has its animations turned off, from the text of `kdeglobals`.
+pub fn animations_off(config: str) -> bool {
+    for line in config.lines() {
+        if line.starts_with("AnimationDurationFactor=") {
+            let factor = std.num.parse_f64(line["AnimationDurationFactor=".len()..].trim()) ?? 1.0
+            return factor <= 0.0
+        }
+    }
+    false
+}
