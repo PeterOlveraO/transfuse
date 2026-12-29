@@ -1,12 +1,6 @@
 .blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
 /transfuse
+/app/transfuse-app
 
 # Videos
 *.mts
@@ -15,4 +9,3 @@
 *.M2TS
 *.mp4
 *.transfuse-part
-__pycache__/
